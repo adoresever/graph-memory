@@ -700,8 +700,6 @@ export function apply(ctx: DshContext, input: Config = {}): void {
       // is still in flight. Historical recall must wait for that shared probe;
       // otherwise the very first cross-session question can miss all vectors.
       await embeddingReady;
-      const recalled = await recaller.recall(query);
-      signal?.throwIfAborted?.();
       const key = String(id);
       const currentSession = sessionKey(id);
       const session = agent?.session;
@@ -716,6 +714,12 @@ export function apply(ctx: DshContext, input: Config = {}): void {
           && isDshMemorySource(event?.data?.source)
           && event?.surfaceOp?.op === "replace";
       });
+      // Remove evidence already on the surface before each retrieval limit,
+      // so visible hits cannot crowd historical evidence out of the pool.
+      const recalled = await recaller.recall(query, {
+        visibility: { currentSession, visibleMessageIds, hasArchivedHistory },
+      });
+      signal?.throwIfAborted?.();
       const recalledNodes = filterDshRecallNodes(
         recalled.nodes,
         getNodeSources(db, recalled.nodes.map(node => node.id)),

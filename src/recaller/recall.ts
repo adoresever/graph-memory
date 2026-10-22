@@ -24,6 +24,7 @@ import {
   findNavigationSeedTermIds, navigationCandidateTermIds,
   rankTurnMemoryIdsByNavigation, getTurnMemoriesByIds,
   hasTurnMemories,
+  type RecallVisibility,
 } from "../store/store.ts";
 import { personalizedNavigationPageRank } from "../graph/pagerank.ts";
 
@@ -38,8 +39,9 @@ export class Recaller {
     this.embeddingFingerprint = fingerprint;
   }
 
-  async recall(query: string): Promise<RecallResult> {
+  async recall(query: string, options: { visibility?: RecallVisibility } = {}): Promise<RecallResult> {
     const limit = this.cfg.recallMaxNodes;
+    const { visibility } = options;
     let queryVector: number[] | undefined;
     if (this.embed) {
       try {
@@ -50,11 +52,13 @@ export class Recaller {
       }
     }
 
-    const directMemories = this.recallTurnMemories(query, limit, queryVector);
+    const directMemories = this.recallTurnMemories(query, limit, queryVector, visibility);
     const seedIds = findNavigationSeedTermIds(
       this.db,
       query,
-      directMemories.map(memory => memory.id),
+      visibility
+        ? () => this.recallTurnMemories(query, limit, queryVector).map(memory => memory.id)
+        : directMemories.map(memory => memory.id),
     );
     let graphMemories: GmTurnMemory[] = [];
     let navigationScores = new Map<string, number>();
@@ -69,6 +73,7 @@ export class Recaller {
       graphMemories = getTurnMemoriesByIds(
         this.db,
         rankTurnMemoryIdsByNavigation(this.db, navigationScores),
+        visibility,
       );
     }
     const turnMemories = this.mergeTurnMemoryRanks(directMemories, graphMemories, limit);
@@ -78,6 +83,7 @@ export class Recaller {
         this.db,
         memoryIds,
         limit,
+        visibility,
       );
       const { edges } = graphWalk(this.db, nodes.map(node => node.id), 0);
       return {
@@ -90,7 +96,7 @@ export class Recaller {
 
     // Databases created before the turn-memory migration remain searchable.
     // The same confidence rule applies; a legacy node match cannot bypass it.
-    return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db));
+    return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db), visibility);
   }
 
   /**
@@ -142,11 +148,12 @@ export class Recaller {
     query: string,
     limit: number,
     queryVector?: number[],
+    visibility?: RecallVisibility,
   ): GmTurnMemory[] {
-    const lexical = searchTurnMemories(this.db, query, limit);
+    const lexical = searchTurnMemories(this.db, query, limit, visibility);
     const threshold = this.cfg.semanticScoreThreshold;
     const semantic = queryVector && threshold !== undefined
-      ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold)
+      ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold, visibility)
       : [];
     const selected: GmTurnMemory[] = [];
     const seen = new Set<string>();
@@ -169,8 +176,9 @@ export class Recaller {
     limit: number,
     queryVector?: number[],
     legacyOnly = false,
+    visibility?: RecallVisibility,
   ): Promise<RecallResult> {
-    const lexical = searchNodes(this.db, query, limit, legacyOnly);
+    const lexical = searchNodes(this.db, query, limit, legacyOnly, visibility);
     const threshold = this.cfg.semanticScoreThreshold;
     const semantic = queryVector && threshold !== undefined
       ? vectorSearchWithScore(
@@ -179,6 +187,7 @@ export class Recaller {
           limit,
           threshold,
           legacyOnly,
+          visibility,
         )
       : [];
     const selected: GmNode[] = [];

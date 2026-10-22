@@ -20,6 +20,43 @@ import type {
 
 // ─── 工具 ─────────────────────────────────────────────────────
 
+/** Evidence already present verbatim on a host's current context surface. */
+export interface RecallVisibility {
+  currentSession: string;
+  visibleMessageIds: ReadonlySet<string>;
+  hasArchivedHistory: boolean;
+}
+
+// Apply eligibility in SQL, before ranking limits. A bounded result pool can
+// otherwise be filled entirely by evidence the host will immediately remove.
+function memoryVisibilitySql(alias: string, visibility?: RecallVisibility): { sql: string; params: string[] } {
+  if (!visibility) return { sql: "", params: [] };
+  return {
+    sql: `AND (${alias}.session_id<>? OR EXISTS (
+      SELECT 1 FROM gm_turn_memory_sources visible_source
+      WHERE visible_source.memory_id=${alias}.id
+        AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+    ))`,
+    params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds])],
+  };
+}
+
+function nodeVisibilitySql(visibility?: RecallVisibility): { sql: string; params: Array<string | number> } {
+  if (!visibility) return { sql: "", params: [] };
+  return {
+    sql: `AND (
+      EXISTS (SELECT 1 FROM json_each(n.source_sessions) session WHERE session.value<>?)
+      OR EXISTS (
+        SELECT 1 FROM gm_node_sources visible_source
+        WHERE visible_source.node_id=n.id
+          AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+      )
+      OR (?=1 AND NOT EXISTS (SELECT 1 FROM gm_node_sources visible_source WHERE visible_source.node_id=n.id))
+    )`,
+    params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds]), Number(visibility.hasArchivedHistory)],
+  };
+}
+
 function uid(p: string): string {
   return `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -321,9 +358,11 @@ export function searchNodes(
   query: string,
   limit = 6,
   withoutTurnMemory = false,
+  visibility?: RecallVisibility,
 ): GmNode[] {
   const terms = Array.from(new Set(query.trim().split(/\s+/).filter(Boolean)));
-  if (!terms.length) return topNodes(db, limit);
+  if (!terms.length) return topNodes(db, limit, visibility);
+  const visible = nodeVisibilitySql(visibility);
 
   if (fts5Available(db)) {
     try {
@@ -332,6 +371,7 @@ export function searchNodes(
         SELECT n.*, rank FROM gm_nodes_fts fts
         JOIN gm_nodes n ON n.rowid = fts.rowid
         WHERE gm_nodes_fts MATCH ? AND n.status = 'active'
+          ${visible.sql}
           ${withoutTurnMemory ? `AND NOT EXISTS (
             SELECT 1 FROM gm_node_sources node_source
             JOIN gm_turn_memory_sources memory_source
@@ -339,7 +379,7 @@ export function searchNodes(
             WHERE node_source.node_id=n.id
           )` : ""}
         ORDER BY rank LIMIT ?
-      `).all(ftsQuery, limit) as any[];
+      `).all(ftsQuery, ...visible.params, limit) as any[];
       if (rows.length > 0) return rows.map(toNode);
     } catch { /* FTS 查询失败，降级 */ }
   }
@@ -348,6 +388,7 @@ export function searchNodes(
   const likes = terms.flatMap(t => [`%${t}%`, `%${t}%`, `%${t}%`]);
   return (db.prepare(`
     SELECT * FROM gm_nodes n WHERE status='active' AND (${where})
+      ${visible.sql}
       ${withoutTurnMemory ? `AND NOT EXISTS (
         SELECT 1 FROM gm_node_sources node_source
         JOIN gm_turn_memory_sources memory_source
@@ -355,15 +396,16 @@ export function searchNodes(
         WHERE node_source.node_id=n.id
       )` : ""}
     ORDER BY pagerank DESC, validated_count DESC, updated_at DESC LIMIT ?
-  `).all(...likes, limit) as any[]).map(toNode);
+  `).all(...likes, ...visible.params, limit) as any[]).map(toNode);
 }
 
 /** 热门节点：综合 pagerank + validatedCount 排序 */
-export function topNodes(db: DatabaseSyncInstance, limit = 6): GmNode[] {
+export function topNodes(db: DatabaseSyncInstance, limit = 6, visibility?: RecallVisibility): GmNode[] {
+  const visible = nodeVisibilitySql(visibility);
   return (db.prepare(`
-    SELECT * FROM gm_nodes WHERE status='active'
+    SELECT * FROM gm_nodes n WHERE status='active' ${visible.sql}
     ORDER BY pagerank DESC, validated_count DESC, updated_at DESC LIMIT ?
-  `).all(limit) as any[]).map(toNode);
+  `).all(...visible.params, limit) as any[]).map(toNode);
 }
 
 // ─── 递归 CTE 图遍历 ────────────────────────────────────────
@@ -752,11 +794,13 @@ export function upsertTurnMemory(
 export function getTurnMemoriesByIds(
   db: DatabaseSyncInstance,
   ids: string[],
+  visibility?: RecallVisibility,
 ): GmTurnMemory[] {
   const memories: GmTurnMemory[] = [];
-  const statement = db.prepare("SELECT * FROM gm_turn_memories WHERE id=?");
+  const visible = memoryVisibilitySql("m", visibility);
+  const statement = db.prepare(`SELECT * FROM gm_turn_memories m WHERE id=? ${visible.sql}`);
   for (const id of ids) {
-    const row = statement.get(id);
+    const row = statement.get(id, ...visible.params);
     if (row) memories.push(toTurnMemory(db, row));
   }
   return memories;
@@ -915,7 +959,7 @@ export function getNavigationTriplesForMemories(
 export function findNavigationSeedTermIds(
   db: DatabaseSyncInstance,
   query: string,
-  memoryIds: string[] = [],
+  memoryIds: string[] | (() => string[]) = [],
 ): string[] {
   const normalizedQuery = normalizedNavigationTerm(query);
   const seeds: string[] = [];
@@ -949,14 +993,20 @@ export function findNavigationSeedTermIds(
   // Literal entity/attribute evidence is the strongest routing signal. Only
   // fall back to endpoints from semantically matched summaries when the user
   // phrased the question differently from every stored navigation term.
-  if (!seeds.length && memoryIds.length) {
+  // A host may defer its unfiltered seed lookup until literal terms fail.
+  // Visible memories can still route to historical evidence without taking
+  // any of the eligible output slots.
+  const fallbackIds = !seeds.length
+    ? typeof memoryIds === "function" ? memoryIds() : memoryIds
+    : [];
+  if (fallbackIds.length) {
     const statement = db.prepare(`
       SELECT subject_id, object_id
       FROM gm_navigation_triples
       WHERE memory_id=?
       ORDER BY created_at, id
     `);
-    for (const memoryId of memoryIds) {
+    for (const memoryId of fallbackIds) {
       for (const row of statement.all(memoryId) as any[]) {
         append(String(row.subject_id));
         append(String(row.object_id));
@@ -1052,18 +1102,20 @@ export function searchTurnMemories(
   db: DatabaseSyncInstance,
   query: string,
   limit: number,
+  visibility?: RecallVisibility,
 ): GmTurnMemory[] {
   const phrase = query.trim().replace(/\s+/g, " ");
   if (!phrase) return [];
   // Semantic search handles paraphrases. The lexical fallback deliberately
   // requires the complete phrase; OR-ing common words such as "is"/"the"
   // turns a fallback into another source of unrelated prompt injection.
+  const visible = memoryVisibilitySql("m", visibility);
   const rows = db.prepare(`
-    SELECT * FROM gm_turn_memories
-    WHERE summary LIKE ?
+    SELECT * FROM gm_turn_memories m
+    WHERE summary LIKE ? ${visible.sql}
     ORDER BY updated_at DESC
     LIMIT ?
-  `).all(`%${phrase}%`, limit) as any[];
+  `).all(`%${phrase}%`, ...visible.params, limit) as any[];
   return rows.map(row => toTurnMemory(db, row));
 }
 
@@ -1095,12 +1147,15 @@ export function turnMemoryVectorSearchWithScore(
   queryVec: number[],
   limit: number,
   minScore: number,
+  visibility?: RecallVisibility,
 ): ScoredTurnMemory[] {
+  const visible = memoryVisibilitySql("m", visibility);
   const rows = db.prepare(`
     SELECT v.embedding, m.*
     FROM gm_turn_vectors v
     JOIN gm_turn_memories m ON m.id=v.memory_id
-  `).all() as any[];
+    WHERE 1=1 ${visible.sql}
+  `).all(...visible.params) as any[];
   if (!rows.length) return [];
   const query = new Float32Array(queryVec);
   const queryNorm = vectorNorm(query);
@@ -1118,19 +1173,22 @@ export function nodesForTurnMemories(
   db: DatabaseSyncInstance,
   memoryIds: string[],
   limit: number,
+  visibility?: RecallVisibility,
 ): GmNode[] {
   const results: GmNode[] = [];
   const seen = new Set<string>();
+  const visible = nodeVisibilitySql(visibility);
   const statement = db.prepare(`
     SELECT DISTINCT n.*
     FROM gm_turn_memory_sources memory_source
     JOIN gm_node_sources node_source ON node_source.message_id=memory_source.message_id
     JOIN gm_nodes n ON n.id=node_source.node_id
     WHERE memory_source.memory_id=? AND n.status='active'
+      ${visible.sql}
     ORDER BY n.updated_at DESC
   `);
   for (const memoryId of memoryIds) {
-    for (const row of statement.all(memoryId) as any[]) {
+    for (const row of statement.all(memoryId, ...visible.params) as any[]) {
       if (seen.has(row.id)) continue;
       seen.add(row.id);
       results.push(toNode(row));
@@ -1245,18 +1303,21 @@ export function vectorSearchWithScore(
   limit: number,
   minScore?: number,
   withoutTurnMemory = false,
+  visibility?: RecallVisibility,
 ): ScoredNode[] {
+  const visible = nodeVisibilitySql(visibility);
   const rows = db.prepare(`
     SELECT v.node_id, v.embedding, n.*
     FROM gm_vectors v JOIN gm_nodes n ON n.id = v.node_id
     WHERE n.status = 'active'
+      ${visible.sql}
       ${withoutTurnMemory ? `AND NOT EXISTS (
         SELECT 1 FROM gm_node_sources node_source
         JOIN gm_turn_memory_sources memory_source
           ON memory_source.message_id=node_source.message_id
         WHERE node_source.node_id=n.id
       )` : ""}
-  `).all() as any[];
+  `).all(...visible.params) as any[];
 
   if (!rows.length) return [];
 

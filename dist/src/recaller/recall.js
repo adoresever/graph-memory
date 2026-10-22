@@ -25,8 +25,9 @@ export class Recaller {
         this.embed = fn;
         this.embeddingFingerprint = fingerprint;
     }
-    async recall(query) {
+    async recall(query, options = {}) {
         const limit = this.cfg.recallMaxNodes;
+        const { visibility } = options;
         let queryVector;
         if (this.embed) {
             try {
@@ -37,19 +38,21 @@ export class Recaller {
                 // temporarily unavailable.
             }
         }
-        const directMemories = this.recallTurnMemories(query, limit, queryVector);
-        const seedIds = findNavigationSeedTermIds(this.db, query, directMemories.map(memory => memory.id));
+        const directMemories = this.recallTurnMemories(query, limit, queryVector, visibility);
+        const seedIds = findNavigationSeedTermIds(this.db, query, visibility
+            ? () => this.recallTurnMemories(query, limit, queryVector).map(memory => memory.id)
+            : directMemories.map(memory => memory.id));
         let graphMemories = [];
         let navigationScores = new Map();
         if (seedIds.length) {
             const candidateTermIds = navigationCandidateTermIds(this.db, seedIds);
             navigationScores = personalizedNavigationPageRank(this.db, seedIds, candidateTermIds, this.cfg).scores;
-            graphMemories = getTurnMemoriesByIds(this.db, rankTurnMemoryIdsByNavigation(this.db, navigationScores));
+            graphMemories = getTurnMemoriesByIds(this.db, rankTurnMemoryIdsByNavigation(this.db, navigationScores), visibility);
         }
         const turnMemories = this.mergeTurnMemoryRanks(directMemories, graphMemories, limit);
         if (turnMemories.length) {
             const memoryIds = turnMemories.map(memory => memory.id);
-            const nodes = nodesForTurnMemories(this.db, memoryIds, limit);
+            const nodes = nodesForTurnMemories(this.db, memoryIds, limit, visibility);
             const { edges } = graphWalk(this.db, nodes.map(node => node.id), 0);
             return {
                 nodes,
@@ -60,7 +63,7 @@ export class Recaller {
         }
         // Databases created before the turn-memory migration remain searchable.
         // The same confidence rule applies; a legacy node match cannot bypass it.
-        return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db));
+        return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db), visibility);
     }
     /**
      * Fuse independent summary and graph ranks without mixing incomparable
@@ -97,11 +100,11 @@ export class Recaller {
             .slice(0, limit)
             .map(candidate => candidate.memory);
     }
-    recallTurnMemories(query, limit, queryVector) {
-        const lexical = searchTurnMemories(this.db, query, limit);
+    recallTurnMemories(query, limit, queryVector, visibility) {
+        const lexical = searchTurnMemories(this.db, query, limit, visibility);
         const threshold = this.cfg.semanticScoreThreshold;
         const semantic = queryVector && threshold !== undefined
-            ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold)
+            ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold, visibility)
             : [];
         const selected = [];
         const seen = new Set();
@@ -121,11 +124,11 @@ export class Recaller {
      * Preserve semantic rank. FTS5 contributes exact terms and is the complete
      * fallback when the embedding provider is absent or temporarily fails.
      */
-    async recallPrecise(query, limit, queryVector, legacyOnly = false) {
-        const lexical = searchNodes(this.db, query, limit, legacyOnly);
+    async recallPrecise(query, limit, queryVector, legacyOnly = false, visibility) {
+        const lexical = searchNodes(this.db, query, limit, legacyOnly, visibility);
         const threshold = this.cfg.semanticScoreThreshold;
         const semantic = queryVector && threshold !== undefined
-            ? vectorSearchWithScore(this.db, queryVector, limit, threshold, legacyOnly)
+            ? vectorSearchWithScore(this.db, queryVector, limit, threshold, legacyOnly, visibility)
             : [];
         const selected = [];
         const selectedIds = new Set();

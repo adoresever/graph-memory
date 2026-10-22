@@ -5,7 +5,36 @@
  * Email: Wywelljob@gmail.com
  */
 import { createHash } from "crypto";
-// ─── 工具 ─────────────────────────────────────────────────────
+// Apply eligibility in SQL, before ranking limits. A bounded result pool can
+// otherwise be filled entirely by evidence the host will immediately remove.
+function memoryVisibilitySql(alias, visibility) {
+    if (!visibility)
+        return { sql: "", params: [] };
+    return {
+        sql: `AND (${alias}.session_id<>? OR EXISTS (
+      SELECT 1 FROM gm_turn_memory_sources visible_source
+      WHERE visible_source.memory_id=${alias}.id
+        AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+    ))`,
+        params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds])],
+    };
+}
+function nodeVisibilitySql(visibility) {
+    if (!visibility)
+        return { sql: "", params: [] };
+    return {
+        sql: `AND (
+      EXISTS (SELECT 1 FROM json_each(n.source_sessions) session WHERE session.value<>?)
+      OR EXISTS (
+        SELECT 1 FROM gm_node_sources visible_source
+        WHERE visible_source.node_id=n.id
+          AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+      )
+      OR (?=1 AND NOT EXISTS (SELECT 1 FROM gm_node_sources visible_source WHERE visible_source.node_id=n.id))
+    )`,
+        params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds]), Number(visibility.hasArchivedHistory)],
+    };
+}
 function uid(p) {
     return `${p}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -235,10 +264,11 @@ function fts5Available(db) {
         return false;
     }
 }
-export function searchNodes(db, query, limit = 6, withoutTurnMemory = false) {
+export function searchNodes(db, query, limit = 6, withoutTurnMemory = false, visibility) {
     const terms = Array.from(new Set(query.trim().split(/\s+/).filter(Boolean)));
     if (!terms.length)
-        return topNodes(db, limit);
+        return topNodes(db, limit, visibility);
+    const visible = nodeVisibilitySql(visibility);
     if (fts5Available(db)) {
         try {
             const ftsQuery = terms.map(t => `"${t.replace(/"/g, "")}"`).join(" OR ");
@@ -246,6 +276,7 @@ export function searchNodes(db, query, limit = 6, withoutTurnMemory = false) {
         SELECT n.*, rank FROM gm_nodes_fts fts
         JOIN gm_nodes n ON n.rowid = fts.rowid
         WHERE gm_nodes_fts MATCH ? AND n.status = 'active'
+          ${visible.sql}
           ${withoutTurnMemory ? `AND NOT EXISTS (
             SELECT 1 FROM gm_node_sources node_source
             JOIN gm_turn_memory_sources memory_source
@@ -253,7 +284,7 @@ export function searchNodes(db, query, limit = 6, withoutTurnMemory = false) {
             WHERE node_source.node_id=n.id
           )` : ""}
         ORDER BY rank LIMIT ?
-      `).all(ftsQuery, limit);
+      `).all(ftsQuery, ...visible.params, limit);
             if (rows.length > 0)
                 return rows.map(toNode);
         }
@@ -263,6 +294,7 @@ export function searchNodes(db, query, limit = 6, withoutTurnMemory = false) {
     const likes = terms.flatMap(t => [`%${t}%`, `%${t}%`, `%${t}%`]);
     return db.prepare(`
     SELECT * FROM gm_nodes n WHERE status='active' AND (${where})
+      ${visible.sql}
       ${withoutTurnMemory ? `AND NOT EXISTS (
         SELECT 1 FROM gm_node_sources node_source
         JOIN gm_turn_memory_sources memory_source
@@ -270,14 +302,15 @@ export function searchNodes(db, query, limit = 6, withoutTurnMemory = false) {
         WHERE node_source.node_id=n.id
       )` : ""}
     ORDER BY pagerank DESC, validated_count DESC, updated_at DESC LIMIT ?
-  `).all(...likes, limit).map(toNode);
+  `).all(...likes, ...visible.params, limit).map(toNode);
 }
 /** 热门节点：综合 pagerank + validatedCount 排序 */
-export function topNodes(db, limit = 6) {
+export function topNodes(db, limit = 6, visibility) {
+    const visible = nodeVisibilitySql(visibility);
     return db.prepare(`
-    SELECT * FROM gm_nodes WHERE status='active'
+    SELECT * FROM gm_nodes n WHERE status='active' ${visible.sql}
     ORDER BY pagerank DESC, validated_count DESC, updated_at DESC LIMIT ?
-  `).all(limit).map(toNode);
+  `).all(...visible.params, limit).map(toNode);
 }
 // ─── 递归 CTE 图遍历 ────────────────────────────────────────
 export function graphWalk(db, seedIds, maxDepth) {
@@ -593,11 +626,12 @@ export function upsertTurnMemory(db, input) {
     const row = db.prepare("SELECT * FROM gm_turn_memories WHERE id=?").get(id);
     return toTurnMemory(db, row);
 }
-export function getTurnMemoriesByIds(db, ids) {
+export function getTurnMemoriesByIds(db, ids, visibility) {
     const memories = [];
-    const statement = db.prepare("SELECT * FROM gm_turn_memories WHERE id=?");
+    const visible = memoryVisibilitySql("m", visibility);
+    const statement = db.prepare(`SELECT * FROM gm_turn_memories m WHERE id=? ${visible.sql}`);
     for (const id of ids) {
-        const row = statement.get(id);
+        const row = statement.get(id, ...visible.params);
         if (row)
             memories.push(toTurnMemory(db, row));
     }
@@ -760,14 +794,20 @@ export function findNavigationSeedTermIds(db, query, memoryIds = []) {
     // Literal entity/attribute evidence is the strongest routing signal. Only
     // fall back to endpoints from semantically matched summaries when the user
     // phrased the question differently from every stored navigation term.
-    if (!seeds.length && memoryIds.length) {
+    // A host may defer its unfiltered seed lookup until literal terms fail.
+    // Visible memories can still route to historical evidence without taking
+    // any of the eligible output slots.
+    const fallbackIds = !seeds.length
+        ? typeof memoryIds === "function" ? memoryIds() : memoryIds
+        : [];
+    if (fallbackIds.length) {
         const statement = db.prepare(`
       SELECT subject_id, object_id
       FROM gm_navigation_triples
       WHERE memory_id=?
       ORDER BY created_at, id
     `);
-        for (const memoryId of memoryIds) {
+        for (const memoryId of fallbackIds) {
             for (const row of statement.all(memoryId)) {
                 append(String(row.subject_id));
                 append(String(row.object_id));
@@ -843,19 +883,20 @@ export function hasTurnMemories(db) {
     return Number(db.prepare("SELECT COUNT(*) AS count FROM gm_turn_memories").get()?.count ?? 0) > 0;
 }
 /** Lexical fallback for hosts without a working embedding provider. */
-export function searchTurnMemories(db, query, limit) {
+export function searchTurnMemories(db, query, limit, visibility) {
     const phrase = query.trim().replace(/\s+/g, " ");
     if (!phrase)
         return [];
     // Semantic search handles paraphrases. The lexical fallback deliberately
     // requires the complete phrase; OR-ing common words such as "is"/"the"
     // turns a fallback into another source of unrelated prompt injection.
+    const visible = memoryVisibilitySql("m", visibility);
     const rows = db.prepare(`
-    SELECT * FROM gm_turn_memories
-    WHERE summary LIKE ?
+    SELECT * FROM gm_turn_memories m
+    WHERE summary LIKE ? ${visible.sql}
     ORDER BY updated_at DESC
     LIMIT ?
-  `).all(`%${phrase}%`, limit);
+  `).all(`%${phrase}%`, ...visible.params, limit);
     return rows.map(row => toTurnMemory(db, row));
 }
 export function saveTurnVector(db, memoryId, content, vec) {
@@ -872,12 +913,14 @@ export function getTurnVectorHash(db, memoryId) {
     return db.prepare("SELECT content_hash FROM gm_turn_vectors WHERE memory_id=?").get(memoryId)
         ?.content_hash ?? null;
 }
-export function turnMemoryVectorSearchWithScore(db, queryVec, limit, minScore) {
+export function turnMemoryVectorSearchWithScore(db, queryVec, limit, minScore, visibility) {
+    const visible = memoryVisibilitySql("m", visibility);
     const rows = db.prepare(`
     SELECT v.embedding, m.*
     FROM gm_turn_vectors v
     JOIN gm_turn_memories m ON m.id=v.memory_id
-  `).all();
+    WHERE 1=1 ${visible.sql}
+  `).all(...visible.params);
     if (!rows.length)
         return [];
     const query = new Float32Array(queryVec);
@@ -892,19 +935,21 @@ export function turnMemoryVectorSearchWithScore(db, queryVec, limit, minScore) {
         .slice(0, limit);
 }
 /** Resolve graph navigation nodes whose evidence belongs to matched turns. */
-export function nodesForTurnMemories(db, memoryIds, limit) {
+export function nodesForTurnMemories(db, memoryIds, limit, visibility) {
     const results = [];
     const seen = new Set();
+    const visible = nodeVisibilitySql(visibility);
     const statement = db.prepare(`
     SELECT DISTINCT n.*
     FROM gm_turn_memory_sources memory_source
     JOIN gm_node_sources node_source ON node_source.message_id=memory_source.message_id
     JOIN gm_nodes n ON n.id=node_source.node_id
     WHERE memory_source.memory_id=? AND n.status='active'
+      ${visible.sql}
     ORDER BY n.updated_at DESC
   `);
     for (const memoryId of memoryIds) {
-        for (const row of statement.all(memoryId)) {
+        for (const row of statement.all(memoryId, ...visible.params)) {
             if (seen.has(row.id))
                 continue;
             seen.add(row.id);
@@ -989,18 +1034,20 @@ export function getVectorStats(db) {
     const dimensions = [...new Set(rows.map((row) => row.embedding.byteLength / 4))].sort((a, b) => a - b);
     return { count, dimensions };
 }
-export function vectorSearchWithScore(db, queryVec, limit, minScore, withoutTurnMemory = false) {
+export function vectorSearchWithScore(db, queryVec, limit, minScore, withoutTurnMemory = false, visibility) {
+    const visible = nodeVisibilitySql(visibility);
     const rows = db.prepare(`
     SELECT v.node_id, v.embedding, n.*
     FROM gm_vectors v JOIN gm_nodes n ON n.id = v.node_id
     WHERE n.status = 'active'
+      ${visible.sql}
       ${withoutTurnMemory ? `AND NOT EXISTS (
         SELECT 1 FROM gm_node_sources node_source
         JOIN gm_turn_memory_sources memory_source
           ON memory_source.message_id=node_source.message_id
         WHERE node_source.node_id=n.id
       )` : ""}
-  `).all();
+  `).all(...visible.params);
     if (!rows.length)
         return [];
     const q = new Float32Array(queryVec);
