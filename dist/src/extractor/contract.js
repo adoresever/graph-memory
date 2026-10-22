@@ -1,7 +1,10 @@
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
+const EXTRACTION_OUTCOMES = [
+    "completed", "partial", "failed", "informational", "unknown",
+];
 const OutcomeSchema = Type.String({
-    enum: ["completed", "partial", "failed", "informational", "unknown"],
+    enum: EXTRACTION_OUTCOMES,
     description: "Required final status of this completed dialogue turn.",
 });
 const NavigationTripleSchema = Type.Object({
@@ -36,8 +39,15 @@ export const GRAPH_EXTRACTION_TOOL = Object.freeze({
 });
 /** Fail closed before normalization or persistence when the contract is incomplete. */
 export function assertGraphExtractionContract(value) {
-    if (Value.Check(GRAPH_EXTRACTION_SCHEMA, value))
+    if (Value.Check(GRAPH_EXTRACTION_SCHEMA, value)) {
+        // TypeBox treats enum on Type.String as provider-facing metadata, so its
+        // runtime string check alone does not enforce membership. Keep the flat
+        // provider schema and reject unknown statuses at this shared boundary.
+        if (!EXTRACTION_OUTCOMES.includes(value.outcome)) {
+            throw new TypeError("graph extraction contract violation: /outcome: Expected a declared outcome");
+        }
         return;
+    }
     const errors = Array.from(Value.Errors(GRAPH_EXTRACTION_SCHEMA, value))
         .slice(0, 3)
         .map(error => `${error.path || "/"}: ${error.message}`)
