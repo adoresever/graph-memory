@@ -5,16 +5,21 @@
  * Email: Wywelljob@gmail.com
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync, type DatabaseSyncInstance } from "../src/store/sqlite.ts";
+import { openDb } from "../src/store/db.ts";
 import { createTestDb, insertNode, insertEdge } from "./helpers.ts";
 import { assembleContext, buildSystemPromptAddition } from "../src/format/assemble.ts";
-import { findById, saveMessageOnce, upsertNode } from "../src/store/store.ts";
+import { findById, saveMessageOnce, upsertNode, upsertTurnMemory } from "../src/store/store.ts";
 import type { GmNode, GmEdge } from "../src/types.ts";
 
 let db: DatabaseSyncInstance;
 
 beforeEach(() => { db = createTestDb(); });
+afterEach(() => { db.close(); });
 
 // ═══════════════════════════════════════════════════════════════
 // buildSystemPromptAddition
@@ -164,5 +169,75 @@ describe("assembleContext", () => {
     expect(episodicXml.match(/唯一用户事实/g)).toHaveLength(1);
     expect(episodicXml.match(/唯一助手确认/g)).toHaveLength(1);
     expect(episodicXml.match(/<trace /g)).toHaveLength(1);
+  });
+});
+
+describe("disk-backed evidence scope for shared nodes", () => {
+  function withSharedNode(check: (fixture: {
+    database: DatabaseSyncInstance;
+    node: GmNode;
+    memories: ReturnType<typeof upsertTurnMemory>[];
+  }) => void) {
+    const directory = mkdtempSync(join(tmpdir(), "gm-assemble-evidence-"));
+    const database = openDb(join(directory, "memory.db"));
+    try {
+      const memories: ReturnType<typeof upsertTurnMemory>[] = [];
+      let node!: GmNode;
+      for (const project of [1, 5]) {
+        const sessionId = `project-${project}`;
+        const sources = ["user", "assistant"].map(role => {
+          const messageId = `${sessionId}:${role}`;
+          const text = role === "user" ? `项目${project}的问题` : `项目${project}的完整回答`;
+          saveMessageOnce(database, messageId, sessionId, 1, role, text);
+          return { messageId, turnIndex: 1 };
+        });
+        node = upsertNode(database, {
+          name: "shared-deployment", type: "SKILL", description: "共享部署说明", content: "共享部署说明",
+          operation: memories.length ? "confirm" : "create",
+        }, sessionId, sources).node;
+        memories.push(upsertTurnMemory(database, {
+          sessionId, summary: `项目${project}部署完成`, outcome: "completed", sources,
+        }));
+      }
+      check({ database, node, memories });
+    } finally {
+      database.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  it("keeps a shared node from adding evidence outside the selected turn memory", () => {
+    withSharedNode(({ database, node, memories }) => {
+      const { episodicXml } = assembleContext(database, {
+        recalledNodes: [node], recalledEdges: [], recalledMemories: [memories[0]],
+      });
+      expect(episodicXml).toContain("项目1的问题");
+      expect(episodicXml).toContain("项目1的完整回答");
+      expect(episodicXml).not.toContain("项目5");
+    });
+  });
+
+  it("preserves both complete Q/A pairs when both turn memories were selected", () => {
+    withSharedNode(({ database, node, memories }) => {
+      const { episodicXml } = assembleContext(database, {
+        recalledNodes: [node], recalledEdges: [], recalledMemories: memories,
+      });
+      for (const project of [1, 5]) {
+        expect(episodicXml.match(new RegExp(`项目${project}的问题`, "g"))).toHaveLength(1);
+        expect(episodicXml.match(new RegExp(`项目${project}的完整回答`, "g"))).toHaveLength(1);
+      }
+    });
+  });
+
+  it("keeps legacy node evidence available when no turn memory was selected", () => {
+    withSharedNode(({ database, node }) => {
+      const { episodicXml } = assembleContext(database, {
+        recalledNodes: [node], recalledEdges: [],
+      });
+      for (const project of [1, 5]) {
+        expect(episodicXml).toContain(`项目${project}的问题`);
+        expect(episodicXml).toContain(`项目${project}的完整回答`);
+      }
+    });
   });
 });

@@ -673,6 +673,7 @@ export function getNodeSourceMessages(
   db: DatabaseSyncInstance,
   nodeId: string,
   excludedMessageIds: ReadonlySet<string> = new Set(),
+  allowedMessageIds?: ReadonlySet<string>,
 ): Array<{ sessionId: string; turnIndex: number; role: string; text: string; createdAt: number }> {
   const rows = db.prepare(`
     SELECT s.message_id, s.session_id, s.turn_index, m.role, m.content, m.created_at
@@ -683,6 +684,7 @@ export function getNodeSourceMessages(
   `).all(nodeId) as any[];
   const results: Array<{ sessionId: string; turnIndex: number; role: string; text: string; createdAt: number }> = [];
   for (const row of rows) {
+    if (allowedMessageIds && !allowedMessageIds.has(String(row.message_id))) continue;
     if (excludedMessageIds.has(String(row.message_id))) continue;
     let text = "";
     try {

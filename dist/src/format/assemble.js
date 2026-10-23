@@ -35,6 +35,11 @@ export function assembleContext(db, params) {
         map.set(n.id, n);
     const selected = Array.from(map.values()).filter(n => n.status === "active");
     const memories = params.recalledMemories ?? [];
+    // A shared node must not broaden the exact evidence chosen by turn recall.
+    // Legacy node-only recall has no selected turn sources to constrain it.
+    const allowedNodeSourceMessageIds = memories.length
+        ? new Set(memories.flatMap(memory => memory.sources.map(source => source.messageId)))
+        : undefined;
     const recalledMemoryIds = new Set(memories.map(memory => memory.id));
     const triples = (params.recalledTriples ?? [])
         .filter(triple => recalledMemoryIds.has(triple.memoryId));
@@ -78,11 +83,11 @@ export function assembleContext(db, params) {
     for (const node of selected) {
         if (!node.sourceSessions?.length)
             continue;
-        const exact = getNodeSourceMessages(db, node.id, params.excludedSourceMessageIds);
+        const exact = getNodeSourceMessages(db, node.id, params.excludedSourceMessageIds, allowedNodeSourceMessageIds);
         if (!exact.length)
             continue;
-        // Legacy nodes without a turn-memory row remain traceable. Evidence
-        // already emitted for a matched capsule is deduplicated here.
+        // Node-only legacy recall retains its exact sources. Matched capsules
+        // keep shared nodes from adding evidence from unselected turns.
         appendEvidence(`node:${node.name}`, exact);
     }
     const episodicXml = episodicParts.length

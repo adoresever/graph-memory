@@ -515,7 +515,7 @@ export function getPendingSessionIds(db, limit = 100) {
   `).all(Date.now(), limit).map(row => row.session_id);
 }
 /** Read exact durable message evidence for one node, in source order. */
-export function getNodeSourceMessages(db, nodeId, excludedMessageIds = new Set()) {
+export function getNodeSourceMessages(db, nodeId, excludedMessageIds = new Set(), allowedMessageIds) {
     const rows = db.prepare(`
     SELECT s.message_id, s.session_id, s.turn_index, m.role, m.content, m.created_at
     FROM gm_node_sources s
@@ -525,6 +525,8 @@ export function getNodeSourceMessages(db, nodeId, excludedMessageIds = new Set()
   `).all(nodeId);
     const results = [];
     for (const row of rows) {
+        if (allowedMessageIds && !allowedMessageIds.has(String(row.message_id)))
+            continue;
         if (excludedMessageIds.has(String(row.message_id)))
             continue;
         let text = "";
