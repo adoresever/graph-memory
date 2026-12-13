@@ -1,6 +1,12 @@
 import { SqliteGraphSnapshotStore } from "./sqlite.ts";
 import { GraphMemoryProRemoteService } from "./remote-host.ts";
-import type { GraphMemoryProHostApi, GraphNodeId, GraphSnapshotRequest } from "./types.ts";
+import type {
+  GraphMemoryProHostApi,
+  GraphNodeId,
+  GraphSnapshotRequest,
+  NavigationSnapshotRequest,
+  NavigationTermId,
+} from "./types.ts";
 
 export const name = "graph-memory-pro-dsh";
 export const inject = ["tools"];
@@ -50,6 +56,8 @@ export function apply(ctx: DshContext, input: Config = {}): void {
   const service: GraphMemoryProHostApi = {
     getSnapshot: (request) => store.getSnapshot(request),
     getNodeDetail: (id) => store.getNodeDetail(id),
+    getNavigationSnapshot: (request) => store.getNavigationSnapshot(request),
+    getNavigationTermDetail: (id) => store.getNavigationTermDetail(id),
   };
 
   if (input.remoteEnabled ?? true) {
@@ -91,6 +99,39 @@ export function apply(ctx: DshContext, input: Config = {}): void {
       output: jsonOutput("Graph Memory node detail"),
       execute: async (args: { id: string }) => JSON.stringify(
         service.getNodeDetail(args.id as GraphNodeId),
+      ),
+    });
+
+    ctx.tools.register({
+      name: "gm_navigation_snapshot",
+      description: "Return a bounded projection of the live SPO navigation graph (gm_navigation_terms + gm_navigation_triples).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Optional topic or term filter" },
+          maxNodes: { type: "integer", minimum: 1 },
+          maxEdges: { type: "integer", minimum: 1 },
+        },
+        additionalProperties: false,
+      },
+      output: jsonOutput("Graph Memory navigation snapshot"),
+      execute: async (args: NavigationSnapshotRequest) => JSON.stringify(
+        service.getNavigationSnapshot(args),
+      ),
+    });
+
+    ctx.tools.register({
+      name: "gm_navigation_term",
+      description: "Load linked SPO triples, turn summaries, and bounded Q/A provenance for one navigation term id.",
+      parameters: {
+        type: "object",
+        properties: { id: { type: "string", minLength: 1 } },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      output: jsonOutput("Graph Memory navigation term detail"),
+      execute: async (args: { id: string }) => JSON.stringify(
+        service.getNavigationTermDetail(args.id as NavigationTermId),
       ),
     });
   }

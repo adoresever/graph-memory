@@ -18,4 +18,11 @@ export type {
   GraphSnapshotEdge,
   GraphSnapshotNode,
   GraphSnapshotRequest,
+  NavigationSnapshot,
+  NavigationSnapshotEdge,
+  NavigationSnapshotNode,
+  NavigationSnapshotRequest,
+  NavigationTermDetail,
+  NavigationTermId,
+  NavigationTripleId,
 } from "./types.ts";

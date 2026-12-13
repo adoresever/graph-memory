@@ -32,11 +32,18 @@ describe("DSH Pro Lite host", () => {
     };
 
     apply(ctx, { dbPath: join(dir, "memory.db"), remoteEnabled: false });
-    expect(tools.map((tool) => tool.name)).toEqual(["gm_graph_snapshot", "gm_graph_node"]);
+    expect(tools.map((tool) => tool.name)).toEqual([
+      "gm_graph_snapshot",
+      "gm_graph_node",
+      "gm_navigation_snapshot",
+      "gm_navigation_term",
+    ]);
     const service = services.get(GRAPH_MEMORY_PRO_SERVICE) as GraphMemoryProHostApi;
     expect(service.getSnapshot().nodes).toEqual([]);
+    expect(service.getNavigationSnapshot().nodes).toEqual([]);
     for (const dispose of disposers.reverse()) await dispose();
     expect(services.has(GRAPH_MEMORY_PRO_SERVICE)).toBe(false);
     expect(() => service.getSnapshot()).toThrow(/closed/);
+    expect(() => service.getNavigationSnapshot()).toThrow(/closed/);
   });
 });

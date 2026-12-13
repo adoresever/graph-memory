@@ -9,13 +9,21 @@ export class GraphMemoryProRemoteService extends TypertRemoteService {
         for (const initialize of remoteInitializers)
             initialize.call(this);
     }
-    /** Return one validated, bounded graph projection. */
+    /** Return one validated, bounded legacy concept graph projection. */
     snapshot(request) {
         return this.#api.getSnapshot(request);
     }
-    /** Return bounded content for one selected opaque node id. */
+    /** Return bounded content for one selected opaque legacy node id. */
     detail(id) {
         return this.#api.getNodeDetail(id);
+    }
+    /** Return one validated, bounded SPO navigation graph projection (Issue #121). */
+    navigationSnapshot(request) {
+        return this.#api.getNavigationSnapshot(request);
+    }
+    /** Return bounded turn summaries and source provenance for one navigation term. */
+    navigationDetail(id) {
+        return this.#api.getNavigationTermDetail(id);
     }
 }
 function markRemote(method) {
@@ -30,3 +38,5 @@ function markRemote(method) {
 }
 markRemote("snapshot");
 markRemote("detail");
+markRemote("navigationSnapshot");
+markRemote("navigationDetail");
