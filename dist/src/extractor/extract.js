@@ -40,7 +40,7 @@ const EXTRACT_SYS = `你是对话历史导航抽取器：把本轮已完成对�
 1. 核清实况：先结合 Previous Turn Summaries 还原代词指向，再对照 Current Turn 分清「本轮要做什么或定下什么」「哪些已落地」「哪些仍待推进」。
 2. summary（必填）：用与用户一致的语言写成独立完整的一句话（六十字上下），写明具体对象真名、核心决定或结果状态。
 3. outcome（必填）：按最终回答明确报告的实况选择 completed、partial、failed、informational、unknown 之一。
-4. triples（必填数组，最多 8 条去重）：仅当本轮出现具体具名对象、模块／文件／工具关系、明确配置值或约束偏好时，从 summary 提炼 {subject, predicate, object}；subject 与 object 各自独立可读并带具体对象名称（让脱离本轮语境仍可精准定位），predicate 用简短自然语言；本轮纯寒暄或无明确具名关系时返回 []。
+4. triples（必填数组，最多 8 条去重）：仅当本轮出现具体具名对象、模块／文件／工具关系、明确配置值或约束偏好时，从 summary 提炼 {subject, predicate, object}；subject 与 object 使用简洁稳定的核心名词短语、标识符或具体取值（如项目名、模块名、文件名、参数值），把动作、判定与结果状态留在 predicate、outcome 与 summary 中，使每个节点跨轮可直接复用；本轮纯寒暄或无明确具名关系时返回 []。
 
 仅调用一次 submit_result 提交包含 summary、outcome、triples 三个顶层字段的 JSON。`;
 // ─── 提取 User Prompt ───────────────────────────────────────────

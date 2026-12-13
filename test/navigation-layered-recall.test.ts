@@ -112,6 +112,37 @@ describe("issue #124 boundary safety & ChaTV navigation hygiene", () => {
     expect(findNavigationSeedTermIds(db, "ok", [], { allowReverseMatch: true })).toEqual([]);
   });
 
+  it("matches distinctive technical identifiers inside compound stored terms without embeddings", async () => {
+    addTurn(
+      "dsh:repo-eval",
+      1,
+      "评估 homeline-residential-exit-skill",
+      "homeline-residential-exit-skill 仓库依赖 VPN Gate 公开节点，不建议直接上生产。",
+      "评估结论：homeline-residential-exit-skill 仓库依赖 VPN Gate 公开节点且缺少出口白名单校验。",
+      [
+        { subject: "homeline-residential-exit-skill 仓库", predicate: "依赖", object: "VPN Gate 公开节点" },
+        { subject: "OrderService 模块", predicate: "监听端口", object: "9090" },
+      ],
+    );
+    detectNavigationCommunities(db);
+
+    const recaller = new Recaller(db, { ...DEFAULT_CONFIG, recallMaxNodes: 4 });
+
+    // Kebab-case identifier in query hits compound term even with no embedding provider
+    const repoHit = await recaller.recall("homeline-residential-exit-skill 为什么不建议上生产？");
+    expect(repoHit.turnMemories).toHaveLength(1);
+    expect(repoHit.turnMemories[0]!.sessionId).toBe("dsh:repo-eval");
+
+    // CamelCase identifier in query hits compound term even with no embedding provider
+    const svcHit = await recaller.recall("OrderService 现在监听哪个端口？");
+    expect(svcHit.turnMemories).toHaveLength(1);
+    expect(svcHit.turnMemories[0]!.sessionId).toBe("dsh:repo-eval");
+
+    // Plain English prose words still do NOT trigger identifier matching
+    const plainMiss = await recaller.recall("that is a different session with repository issues");
+    expect(plainMiss.turnMemories).toEqual([]);
+  });
+
   it("cleans self-loops, meta-role hubs, duplicates, and caps triples per turn at 8", () => {
     const cleaned = cleanNavigationTriples([
       { subject: "用户", predicate: "提到", object: "Redis" },

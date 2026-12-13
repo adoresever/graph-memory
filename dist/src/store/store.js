@@ -895,12 +895,33 @@ export function getNavigationTriplesForMemories(db, memoryIds, termScores) {
     });
 }
 /**
+ * Extract deterministic, structurally distinctive technical identifiers from
+ * the raw query (kebab-case, snake_case, dotted/slashed paths, or CamelCase
+ * identifiers of length >= 4 — never plain prose words). Allows a query naming
+ * `homeline-residential-exit-skill` to match a stored compound term like
+ * `homeline-residential-exit-skill 仓库` even without an embedding provider.
+ */
+function extractDistinctiveIdentifiers(rawQuery) {
+    const matches = rawQuery.match(/[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+|[A-Za-z][a-z0-9]*[A-Z][A-Za-z0-9]*/g) ?? [];
+    const out = [];
+    const seen = new Set();
+    for (const m of matches) {
+        const norm = normalizedNavigationTerm(m);
+        if (norm.length < 4 || seen.has(norm) || isStructuralNoiseTerm(norm))
+            continue;
+        seen.add(norm);
+        out.push(norm);
+    }
+    return out;
+}
+/**
  * Resolve query seeds from the compact SPO index without another model call.
  * Summary vectors handle paraphrases; this path deliberately handles literal
  * entity/attribute mentions with deterministic word/digit boundaries.
  */
 export function findNavigationSeedTermIds(db, query, memoryIds = [], options = {}) {
     const normalizedQuery = normalizedNavigationTerm(query);
+    const distinctiveIds = extractDistinctiveIdentifiers(query);
     const allowReverseMatch = options.allowReverseMatch ?? false;
     const minTermLength = Math.max(2, options.minTermLength ?? 2);
     const seeds = [];
@@ -919,6 +940,8 @@ export function findNavigationSeedTermIds(db, query, memoryIds = [], options = {
             if (isStructuralNoiseTerm(row.normalized))
                 return false;
             if (containsTermWithBoundary(normalizedQuery, row.normalized))
+                return true;
+            if (distinctiveIds.some(id => containsTermWithBoundary(row.normalized, id)))
                 return true;
             if (allowReverseMatch
                 && normalizedQuery.length >= 3
