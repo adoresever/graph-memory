@@ -93,6 +93,62 @@ export class Recaller {
         return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db), visibility);
     }
     /**
+     * Run multiple bounded recall queries and fuse results with deduplication
+     * while preserving the full layered `RecallResult` (`turnMemories`,
+     * `triples`, `nodes`, `edges`). Addresses the core multi-query need from
+     * PR #101 without noisy bigram skill-catalog expansion.
+     */
+    async recallMulti(queries, options = {}) {
+        const maxQueries = Math.max(1, Math.min(8, options.maxQueries ?? 4));
+        const uniqueQueries = Array.from(new Set(queries.map(q => q.trim()).filter(Boolean))).slice(0, maxQueries);
+        if (!uniqueQueries.length)
+            return { nodes: [], edges: [], turnMemories: [], triples: [] };
+        if (uniqueQueries.length === 1)
+            return this.recall(uniqueQueries[0], options);
+        const results = await Promise.all(uniqueQueries.map(q => this.recall(q, options)));
+        return Recaller.mergeMany(results, this.cfg.recallMaxNodes);
+    }
+    static mergeMany(results, limit) {
+        const turnScores = new Map();
+        const nodeMap = new Map();
+        const edgeMap = new Map();
+        const tripleMap = new Map();
+        for (const res of results) {
+            res.turnMemories.forEach((memory, index) => {
+                const entry = turnScores.get(memory.id);
+                const add = 1 / (60 + index + 1);
+                if (entry)
+                    entry.score += add;
+                else
+                    turnScores.set(memory.id, { memory, score: add });
+            });
+            for (const triple of res.triples) {
+                if (!tripleMap.has(triple.id))
+                    tripleMap.set(triple.id, triple);
+            }
+            for (const node of res.nodes) {
+                if (!nodeMap.has(node.id) && nodeMap.size < limit)
+                    nodeMap.set(node.id, node);
+            }
+            for (const edge of res.edges) {
+                if (!edgeMap.has(edge.id))
+                    edgeMap.set(edge.id, edge);
+            }
+        }
+        const turnMemories = Array.from(turnScores.values())
+            .sort((a, b) => b.score - a.score
+            || b.memory.updatedAt - a.memory.updatedAt
+            || a.memory.id.localeCompare(b.memory.id))
+            .slice(0, limit)
+            .map(entry => entry.memory);
+        const keptMemoryIds = new Set(turnMemories.map(m => m.id));
+        const triples = Array.from(tripleMap.values()).filter(t => keptMemoryIds.has(t.memoryId));
+        const nodes = Array.from(nodeMap.values());
+        const keptNodeIds = new Set(nodes.map(n => n.id));
+        const edges = Array.from(edgeMap.values()).filter(e => keptNodeIds.has(e.fromId) && keptNodeIds.has(e.toId));
+        return { nodes, edges, turnMemories, triples };
+    }
+    /**
      * Fuse independent summary and graph ranks without mixing incomparable
      * cosine and PageRank score scales. A memory supported by both routes rises;
      * exact summary matches keep tie priority over graph-only expansion.

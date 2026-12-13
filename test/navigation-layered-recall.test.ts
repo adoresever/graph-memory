@@ -181,7 +181,7 @@ describe("issue #124 boundary safety & ChaTV navigation hygiene", () => {
     expect(recalled.turnMemories).toEqual([]);
   });
 
-  it("builds a fast topic map and compact chronological Layer-1 navigation index", () => {
+  it("builds a fast topic map and compact chronological Layer-1 navigation index", async () => {
     const first = addTurn(
       "dsh:s1",
       1,
@@ -207,11 +207,17 @@ describe("issue #124 boundary safety & ChaTV navigation hygiene", () => {
       freshTurnCount: 5,
     });
     expect(index.text).toContain("分层导航索引（Layer 1）");
-    expect(index.text).toContain(`id=${first.id}`);
-    expect(index.text).toContain(`id=${second.id}`);
+    expect(index.text).toContain("本会话｜turn #1");
+    expect(index.text).toContain("session=s2｜turn #2");
     expect(index.text).toContain("gm_read_turn");
     expect(index.text).not.toContain("<episodic_context>");
     expect(index.memoryIds).toEqual([first.id, second.id]);
+
+    // Multi-query recall fuses complementary queries while preserving turnMemories + triples (PR #101)
+    const recaller = new Recaller(db, { ...DEFAULT_CONFIG, recallMaxNodes: 4 });
+    const multi = await recaller.recallMulti(["发布端口", "SQLite"]);
+    expect(multi.turnMemories.map(m => m.id)).toEqual(expect.arrayContaining([first.id, second.id]));
+    expect(multi.triples.length).toBeGreaterThanOrEqual(2);
   });
 });
 
@@ -337,18 +343,21 @@ describe("DSH layered recallMode, recallScope, and active-pull navigation tools"
     expect(result.messages).toHaveLength(2);
     const injected = result.messages[0].content[0].text;
     expect(injected).toContain("分层导航索引（Layer 1）");
-    expect(injected).toContain(`id=${mem.id}`);
+    expect(injected).toContain("session=s-old｜turn #1｜seq 1..2");
     expect(injected).not.toContain("<episodic_context>");
 
-    // Active Layer-2 pull returns exact verbatim original Q/A
-    const detail = await host.tools.get("gm_read_turn").execute({ memoryId: mem.id });
-    expect(detail).toContain("部署端口改成多少？");
-    expect(detail).toContain("已把部署端口改为 9090 并通过健康检查。");
+    // Active Layer-2 pull works via DSH native (sessionId, turn) AND legacy memoryId
+    const detailByCoords = await host.tools.get("gm_read_turn").execute({ sessionId: "s-old", turn: 1 });
+    expect(detailByCoords).toContain("部署端口改成多少？");
+    expect(detailByCoords).toContain("已把部署端口改为 9090 并通过健康检查。");
 
-    // Active topic overview works with empty args
+    const detailById = await host.tools.get("gm_read_turn").execute({ memoryId: mem.id });
+    expect(detailById).toContain("部署端口改成多少？");
+
+    // Active topic overview works with empty args using DSH native coordinates
     const topicMap = await host.tools.get("gm_navigate").execute({});
     expect(topicMap).toContain("部署端口");
-    expect(topicMap).toContain(mem.id);
+    expect(topicMap).toContain("session=s-old｜turn #1");
 
     for (const d of host.disposers) await d();
   });
@@ -397,7 +406,7 @@ describe("DSH layered recallMode, recallScope, and active-pull navigation tools"
     expect(passiveOut.messages).toHaveLength(1); // Zero passive prompt mutation!
 
     const pulled = await activeHost.tools.get("gm_navigate").execute({ query: "Nginx" }, { agent: agent1 });
-    expect(pulled).toContain(otherMem.id);
+    expect(pulled).toContain("session=other｜turn #1｜seq 1..2");
     expect(pulled).toContain("8080");
     for (const d of activeHost.disposers) await d();
 

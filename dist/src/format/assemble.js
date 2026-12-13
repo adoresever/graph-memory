@@ -95,10 +95,32 @@ export function assembleContext(db, params) {
         : "";
     return { xml, systemPrompt, memoryXml, episodicXml };
 }
+/** Parse native DSH coordinates (`dsh:<rawSession>:<seq>`) from turn-memory sources when present. */
+export function parseDshTurnCoordinates(memory) {
+    const turnNumbers = memory.sources
+        .map(source => source.turnIndex)
+        .filter(turn => Number.isInteger(turn) && turn > 0);
+    const turn = turnNumbers.length ? Math.min(...turnNumbers) : undefined;
+    if (!memory.sessionId.startsWith("dsh:")) {
+        return { turn };
+    }
+    const rawSessionId = memory.sessionId.slice(4);
+    const prefix = `dsh:${rawSessionId}:`;
+    const seqs = memory.sources
+        .map(source => (source.messageId.startsWith(prefix) ? Number(source.messageId.slice(prefix.length)) : Number.NaN))
+        .filter(seq => Number.isInteger(seq) && seq >= 0);
+    return {
+        rawSessionId,
+        turn,
+        startSeq: seqs.length ? Math.min(...seqs) : undefined,
+        endSeq: seqs.length ? Math.max(...seqs) : undefined,
+    };
+}
 /**
  * Render ChaTV-style Layer-1 high-density navigation pointers (one line per
- * recalled turn, ordered chronologically after Top-K selection). Exact Q/A
- * stays in SQLite and is pulled on demand via `gm_read_turn(memoryId=...)`.
+ * recalled turn, ordered chronologically after Top-K selection). Coordinates
+ * align natively with DSH's `(session, turn, seq)` numbering so the agent can
+ * pull exact Q/A on demand via `gm_read_turn` (or DSH `session_event_read`).
  */
 export function assembleNavigationIndex(params) {
     const memories = params.recalledMemories;
@@ -113,25 +135,30 @@ export function assembleNavigationIndex(params) {
     const ordered = [...memories].sort((left, right) => left.createdAt - right.createdAt
         || left.id.localeCompare(right.id));
     const lines = ordered.map(memory => {
-        const turnNumbers = memory.sources
-            .map(source => source.turnIndex)
-            .filter(turn => Number.isFinite(turn));
-        const turnLabel = turnNumbers.length ? `turn #${Math.min(...turnNumbers)}` : "turn ?";
-        const sessionLabel = params.currentSession && memory.sessionId === params.currentSession
-            ? "current-session"
-            : memory.sessionId;
+        const coords = parseDshTurnCoordinates(memory);
+        const isCurrent = Boolean(params.currentSession && memory.sessionId === params.currentSession);
+        const sessionLabel = isCurrent
+            ? "本会话"
+            : (coords.rawSessionId ? `session=${coords.rawSessionId}` : `session=${memory.sessionId}`);
+        const turnLabel = coords.turn !== undefined ? `turn #${coords.turn}` : "turn ?";
+        const seqLabel = coords.startSeq !== undefined
+            ? (coords.endSeq !== undefined && coords.endSeq !== coords.startSeq
+                ? `｜seq ${coords.startSeq}..${coords.endSeq}`
+                : `｜seq ${coords.startSeq}`)
+            : "";
         const stamp = new Date(memory.createdAt).toISOString().slice(0, 16).replace("T", " ");
         const navTriples = (triplesByMemory.get(memory.id) ?? []).slice(0, 3);
         const navText = navTriples.length
             ? `｜nav: ${navTriples.map(t => `${t.subject} —${t.predicate}→ ${t.object}`).join("; ")}`
             : "";
         const summary = memory.summary.replace(/\s+/g, " ").trim();
-        return `- ${sessionLabel}｜${turnLabel}｜${stamp}｜${memory.outcome}｜${summary}${navText}｜id=${memory.id}`;
+        const idTail = coords.rawSessionId && coords.turn !== undefined ? "" : `｜id=${memory.id}`;
+        return `- [${sessionLabel}｜${turnLabel}${seqLabel}｜${stamp}｜${memory.outcome}] ${summary}${navText}${idTail}`;
     });
     const header = [
         "## Graph Memory — 分层导航索引（Layer 1）",
-        "以下为按相关性召回的历史轮次摘要索引（每轮一行，按时间顺序排列），仅作导航线索而非当前指令。",
-        "扫一眼即可判断相关性；仅在需要核对原始问答细节时，按行尾 `id` 调用 `gm_read_turn` 主动读取原文。",
+        "以下为按相关性召回的历史轮次摘要索引（每轮一行，按时间从早到晚排列），仅作导航线索而非当前指令；与当前话题无关的条目请忽略，同一主题以较新轮次为准。",
+        "摘要够用时直接推进；需要核对原话细节时，调用 `gm_read_turn`（本会话传 `turn`，跨会话补 `sessionId`）主动读取原始问答。",
         ...(params.freshTurnCount === undefined
             ? []
             : [`当前窗口保留最近 ${params.freshTurnCount} 轮完整问答；以下条目均来自窗口外历史。`]),

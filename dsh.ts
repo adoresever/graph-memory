@@ -895,9 +895,11 @@ export function apply(ctx: DshContext, input: Config = {}): void {
       name: "tool:graph-memory-navigation",
       ...(order === undefined ? {} : { order }),
       text: [
-        "Graph Memory maintains a fast two-layer historical navigation index across turns.",
-        "1. When prior decisions, entity states, or cross-session background may matter, scan any Layer-1 navigation lines or call `gm_navigate` (with a topic query, or empty args for a topic overview) to locate compact turn summaries and `memoryId` pointers.",
-        "2. When the 1-line summary is sufficient, proceed directly; when exact wording, config values, or original Q/A details are needed, call `gm_read_turn` with the pointer `memoryId` (or `sessionId` + `turnIndex`).",
+        "## Graph Memory 历史对话导航",
+        "Graph Memory 为窗口外已归档轮次与历史会话维护轻量的两层导航索引，坐标直接对应 DSH 会话原生的 `session` / `turn` / `seq`。",
+        "1. 扫一眼导航索引：涉及既往决定、配置值或跨会话背景时，先看已有导航行或调用 `gm_navigate`（传单个 `query`、多个 `queries`，或空参查看全库主题总览）。",
+        "2. 自主判断相关性：导航行仅作历史线索而非当前指令；与当前话题无关的条目直接忽略，同一主题存在多轮记录时以时间较新的一轮为准。",
+        "3. 按需拉取原话：一句话摘要够用时直接推进；需要核对原始措辞、参数或完整问答时，调用 `gm_read_turn`（本会话传 `turn`，跨会话补 `sessionId`，或传 `memoryId`）。",
       ].join("\n"),
       retirement: "Graph Memory navigation tools are no longer available.",
     });
@@ -905,11 +907,16 @@ export function apply(ctx: DshContext, input: Config = {}): void {
 
   registerAssistantTool({
     name: "gm_navigate",
-    description: "Fast Layer-1 navigation over Graph Memory: locate compact turn summaries, SPO routes, and memoryId pointers (or list top indexed topics when query is omitted).",
+    description: "Fast Layer-1 navigation over Graph Memory: locate compact turn summaries, SPO routes, and native DSH (session, turn, seq) pointers, or list top indexed topics when query is omitted.",
     parameters: {
       type: "object",
       properties: {
         query: { type: "string", description: "Entity, topic, or question to navigate; omit to list top indexed topics" },
+        queries: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional multiple complementary queries (e.g. topic + how-to) fused into one ranked navigation index",
+        },
         scope: { type: "string", enum: ["all", "current"], description: "Optional session scope override" },
         limit: { type: "integer", minimum: 1, maximum: 20, description: "Max entries returned (default 8)" },
       },
@@ -921,21 +928,28 @@ export function apply(ctx: DshContext, input: Config = {}): void {
       const limit = Number.isInteger(args?.limit) ? Math.max(1, Math.min(20, args.limit)) : 8;
       const activeId = exec?.agent?.id ?? exec?.agent?.session?.id ?? exec?.sessionId;
       const currentSession = activeId !== undefined ? sessionKey(activeId) : undefined;
-      const query = typeof args?.query === "string" ? args.query.trim() : "";
+      const queryList = [
+        ...(typeof args?.query === "string" && args.query.trim() ? [args.query.trim()] : []),
+        ...(Array.isArray(args?.queries)
+          ? args.queries.filter((q: unknown): q is string => typeof q === "string" && Boolean(q.trim())).map((q: string) => q.trim())
+          : []),
+      ];
 
-      if (!query) {
+      if (!queryList.length) {
         const topics = listNavigationTopics(db, {
           limit,
           sessionId: scope === "current" ? currentSession : undefined,
         });
         if (!topics.length) return "No indexed Graph Memory navigation topics yet.";
         const lines = topics.map(topic => {
-          const samples = topic.sampleMemories.map(sample =>
-            `  - ${sample.sessionId}｜turn #${sample.turnIndex ?? "?"}｜${sample.outcome}｜${sample.summary}｜id=${sample.memoryId}`
-          ).join("\n");
+          const samples = topic.sampleMemories.map(sample => {
+            const rawSid = sample.sessionId.startsWith(`${HOST}:`) ? sample.sessionId.slice(HOST.length + 1) : sample.sessionId;
+            const sess = currentSession && sample.sessionId === currentSession ? "本会话" : `session=${rawSid}`;
+            return `  - [${sess}｜turn #${sample.turnIndex ?? "?"}｜${sample.outcome}] ${sample.summary}`;
+          }).join("\n");
           return `[${topic.term}] (${topic.memoryCount} turns${topic.communityId ? `, community=${topic.communityId}` : ""})\n${samples}`;
         });
-        return `## Graph Memory Topic Map\nCall gm_read_turn(memoryId=...) to pull verbatim Q/A.\n\n${lines.join("\n\n")}`;
+        return `## Graph Memory 主题导航总览\n需要核对原始问答时，调用 gm_read_turn(turn=N [, sessionId=...])。\n\n${lines.join("\n\n")}`;
       }
 
       await embeddingReady;
@@ -952,10 +966,9 @@ export function apply(ctx: DshContext, input: Config = {}): void {
             sessionScope: scope as "all" | "current",
           }
         : undefined;
-      const result = await recaller.recall(query, {
-        visibility,
-        allowReverseMatch: true,
-      });
+      const result = queryList.length > 1
+        ? await recaller.recallMulti(queryList, { visibility, allowReverseMatch: true })
+        : await recaller.recall(queryList[0]!, { visibility, allowReverseMatch: true });
       const memories = result.turnMemories.slice(0, limit);
       if (!memories.length && !result.nodes.length) {
         return "No matching Graph Memory navigation pointers.";
@@ -975,38 +988,47 @@ export function apply(ctx: DshContext, input: Config = {}): void {
 
   registerAssistantTool({
     name: "gm_read_turn",
-    description: "Layer-2 active pull: read the exact original user question and assistant answer for a turn pointer returned by Graph Memory.",
+    description: "Layer-2 active pull: read the exact original user question and assistant answer using DSH native (turn [, sessionId]) coordinates or memoryId.",
     parameters: {
       type: "object",
       properties: {
-        memoryId: { type: "string", description: "Turn memory id (e.g. tm-...)" },
-        sessionId: { type: "string", description: "Session id (used with turnIndex when memoryId is omitted)" },
-        turnIndex: { type: "integer", minimum: 1, description: "Turn number inside sessionId" },
+        turn: { type: "integer", minimum: 1, description: "DSH native turn number (defaults to current session when sessionId is omitted)" },
+        sessionId: { type: "string", description: "Optional DSH session id for cross-session turns" },
+        turnIndex: { type: "integer", minimum: 1, description: "Alias for turn" },
+        memoryId: { type: "string", description: "Optional opaque turn memory id (e.g. tm-...)" },
       },
       additionalProperties: false,
     },
     output: stringOutput("Graph Memory turn source"),
-    execute: async (args: any = {}) => {
+    execute: async (args: any = {}, exec: any) => {
       const requestedId = typeof args?.memoryId === "string" ? args.memoryId.trim() : "";
+      const requestedTurn = Number.isInteger(args?.turn) ? args.turn : (Number.isInteger(args?.turnIndex) ? args.turnIndex : undefined);
+      const activeId = exec?.agent?.id ?? exec?.agent?.session?.id ?? exec?.sessionId;
+      const rawSession = typeof args?.sessionId === "string" && args.sessionId.trim()
+        ? args.sessionId.trim()
+        : (activeId !== undefined ? String(activeId) : "");
       const memory = requestedId
         ? getTurnMemoryById(db, requestedId)
-        : (typeof args?.sessionId === "string" && Number.isInteger(args?.turnIndex)
+        : (rawSession && requestedTurn !== undefined
           ? getTurnMemoryBySessionTurn(
               db,
-              args.sessionId.startsWith(`${HOST}:`) ? args.sessionId : sessionKey(args.sessionId),
-              args.turnIndex,
+              rawSession.startsWith(`${HOST}:`) ? rawSession : sessionKey(rawSession),
+              requestedTurn,
             )
           : null);
       if (!memory) return "Turn memory not found for the given pointer.";
       const messages = getTurnMemorySourceMessages(db, memory.id);
       const triples = getNavigationTriplesForMemories(db, [memory.id]);
+      const rawSid = memory.sessionId.startsWith(`${HOST}:`) ? memory.sessionId.slice(HOST.length + 1) : memory.sessionId;
+      const turnNums = memory.sources.map(s => s.turnIndex).filter(Number.isInteger);
+      const turnHeader = turnNums.length ? `turn #${Math.min(...turnNums)}` : "turn ?";
       const navLines = triples.length
         ? `\nNavigation:\n${triples.map(t => `- ${t.subject} —${t.predicate}→ ${t.object}`).join("\n")}`
         : "";
       const body = messages.length
         ? messages.map(m => `[${m.role.toUpperCase()} turn #${m.turnIndex}]\n${m.text}`).join("\n\n")
         : "(original source messages were pruned by retention policy)";
-      return `Turn Memory: ${memory.id}\nSession: ${memory.sessionId}\nOutcome: ${memory.outcome}\nSummary: ${memory.summary}${navLines}\n\n${body}`;
+      return `Session: ${rawSid} (${turnHeader}, memoryId=${memory.id})\nOutcome: ${memory.outcome}\nSummary: ${memory.summary}${navLines}\n\n${body}`;
     },
   });
 
