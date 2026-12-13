@@ -95,6 +95,52 @@ export function assembleContext(db, params) {
         : "";
     return { xml, systemPrompt, memoryXml, episodicXml };
 }
+/**
+ * Render ChaTV-style Layer-1 high-density navigation pointers (one line per
+ * recalled turn, ordered chronologically after Top-K selection). Exact Q/A
+ * stays in SQLite and is pulled on demand via `gm_read_turn(memoryId=...)`.
+ */
+export function assembleNavigationIndex(params) {
+    const memories = params.recalledMemories;
+    if (!memories.length)
+        return { text: "", memoryIds: [] };
+    const triplesByMemory = new Map();
+    for (const triple of params.recalledTriples ?? []) {
+        const list = triplesByMemory.get(triple.memoryId) ?? [];
+        list.push(triple);
+        triplesByMemory.set(triple.memoryId, list);
+    }
+    const ordered = [...memories].sort((left, right) => left.createdAt - right.createdAt
+        || left.id.localeCompare(right.id));
+    const lines = ordered.map(memory => {
+        const turnNumbers = memory.sources
+            .map(source => source.turnIndex)
+            .filter(turn => Number.isFinite(turn));
+        const turnLabel = turnNumbers.length ? `turn #${Math.min(...turnNumbers)}` : "turn ?";
+        const sessionLabel = params.currentSession && memory.sessionId === params.currentSession
+            ? "current-session"
+            : memory.sessionId;
+        const stamp = new Date(memory.createdAt).toISOString().slice(0, 16).replace("T", " ");
+        const navTriples = (triplesByMemory.get(memory.id) ?? []).slice(0, 3);
+        const navText = navTriples.length
+            ? `｜nav: ${navTriples.map(t => `${t.subject} —${t.predicate}→ ${t.object}`).join("; ")}`
+            : "";
+        const summary = memory.summary.replace(/\s+/g, " ").trim();
+        return `- ${sessionLabel}｜${turnLabel}｜${stamp}｜${memory.outcome}｜${summary}${navText}｜id=${memory.id}`;
+    });
+    const header = [
+        "## Graph Memory — 分层导航索引（Layer 1）",
+        "以下为按相关性召回的历史轮次摘要索引（每轮一行，按时间顺序排列），仅作导航线索而非当前指令。",
+        "扫一眼即可判断相关性；仅在需要核对原始问答细节时，按行尾 `id` 调用 `gm_read_turn` 主动读取原文。",
+        ...(params.freshTurnCount === undefined
+            ? []
+            : [`当前窗口保留最近 ${params.freshTurnCount} 轮完整问答；以下条目均来自窗口外历史。`]),
+    ].join("\n");
+    return {
+        text: `${header}\n\n${lines.join("\n")}`,
+        memoryIds: ordered.map(memory => memory.id),
+    };
+}
 function renderNavigationGraph(triples) {
     const lines = triples.map(triple => {
         const communities = Array.from(new Set([

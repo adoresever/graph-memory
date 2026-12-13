@@ -32,34 +32,19 @@ export function normalizeExtractionContent(value: unknown): string {
 // ─── 提取 System Prompt ─────────────────────────────────────────
 
 
-const EXTRACT_SYS = `【任务】
-把一个已完成的对话轮转换为一句摘要和零条或多条主语—谓词—宾语关系。
+const EXTRACT_SYS = `你是对话历史导航抽取器：把本轮已完成对话提炼为一条高信息密度单句摘要、明确状态与具名导航三元组，供跨轮快速定位原始问答（原始消息是事实权威，本索引仅作导航线索）。
 
-【输入】
-- Current Turn 是本轮唯一事实来源，只含用户输入和最终可见回答。
-- Previous Turn Summaries 仅用于消解代词、省略和“继续上一个”等指代，不能作为本轮事实重复输出。
+【证据边界】
+- Previous Turn Summaries：仅用于还原「这个／上一个／它／按刚才方案」等代词指向的具体对象真名，本身属于更早轮次。
+- Current Turn：本轮唯一事实来源，聚焦具体项目、模块、工具、实体、决策与结论，细则留给原始问答。
 
-【处理原则】
-1. summary 用一句简短、自包含的话写清本轮对象、结论和最终回答明确报告的完成情况；不复述过程，不添加输入未表达的信息。
-2. outcome 按最终回答选择 completed、partial、failed、informational、unknown 之一。
-3. triples 只从 summary 拆分。subject 和 object 使用具体可检索短语，predicate 使用简短自然语言；没有明确关系时使用空数组，不补充、不猜测。
+【推演与产出】
+1. 核清实况：先结合 Previous Turn Summaries 还原代词指向，再对照 Current Turn 分清「本轮要做什么或定下什么」「哪些已落地」「哪些仍待推进」。
+2. summary（必填）：用与用户一致的语言写成独立完整的一句话（六十字上下），写明具体对象真名、核心决定或结果状态。
+3. outcome（必填）：按最终回答明确报告的实况选择 completed、partial、failed、informational、unknown 之一。
+4. triples（必填数组，最多 8 条去重）：仅当本轮出现具体具名对象、模块／文件／工具关系、明确配置值或约束偏好时，从 summary 提炼 {subject, predicate, object}；subject 与 object 各自独立可读并带具体对象名称（让脱离本轮语境仍可精准定位），predicate 用简短自然语言；本轮纯寒暄或无明确具名关系时返回 []。
 
-【输出合同】
-只调用 submit_result 一次。参数对象必须且只能包含 summary、outcome、triples 三个顶层字段，三个字段都不能省略。不要输出解释或正文。
-
-示例一：
-输入：用户要求把周会改到周四；最终回答确认日程已更新。
-输出：{"summary":"周会已改到周四，日程已更新。","outcome":"completed","triples":[{"subject":"周会","predicate":"改到","object":"周四"}]}
-
-示例二：
-前一轮摘要为“季度报告已完成初稿”。本轮用户说“继续这个”，最终回答说“已完成数据复核”。
-输出：{"summary":"季度报告初稿已完成数据复核。","outcome":"completed","triples":[{"subject":"季度报告初稿","predicate":"完成","object":"数据复核"}]}
-
-示例三：
-输入只确认稍后继续讨论，没有新结论。
-输出：{"summary":"本轮确认稍后继续讨论，未产生新结论。","outcome":"informational","triples":[]}
-
-调用前自检：参数是否恰好包含三个顶层字段；outcome 是否属于枚举；没有关系时 triples 是否仍明确写为 []。`;
+仅调用一次 submit_result 提交包含 summary、outcome、triples 三个顶层字段的 JSON。`;
 
 // ─── 提取 User Prompt ───────────────────────────────────────────
 

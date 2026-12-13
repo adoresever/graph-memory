@@ -23,6 +23,7 @@ import {
   getNavigationTriplesForMemories,
   findNavigationSeedTermIds, navigationCandidateTermIds,
   rankTurnMemoryIdsByNavigation, getTurnMemoriesByIds,
+  getNavigationTermDocFreq, getTurnMemoryVectorScores,
   hasTurnMemories,
   type RecallVisibility,
 } from "../store/store.ts";
@@ -39,9 +40,12 @@ export class Recaller {
     this.embeddingFingerprint = fingerprint;
   }
 
-  async recall(query: string, options: { visibility?: RecallVisibility } = {}): Promise<RecallResult> {
+  async recall(
+    query: string,
+    options: { visibility?: RecallVisibility; allowReverseMatch?: boolean } = {},
+  ): Promise<RecallResult> {
     const limit = this.cfg.recallMaxNodes;
-    const { visibility } = options;
+    const { visibility, allowReverseMatch = false } = options;
     let queryVector: number[] | undefined;
     if (this.embed) {
       try {
@@ -59,22 +63,54 @@ export class Recaller {
       visibility
         ? () => this.recallTurnMemories(query, limit, queryVector).map(memory => memory.id)
         : directMemories.map(memory => memory.id),
+      { allowReverseMatch },
     );
     let graphMemories: GmTurnMemory[] = [];
     let navigationScores = new Map<string, number>();
     if (seedIds.length) {
+      const termDocFreq = getNavigationTermDocFreq(this.db);
+      const seedWeights = new Map<string, number>();
+      for (const seedId of seedIds) {
+        const df = termDocFreq.get(seedId) ?? 1;
+        // IDF hub dampening (ported from ChaTV): high-degree terms appearing
+        // across many turns are dampened so specific entities lead PPR.
+        seedWeights.set(seedId, df > 6 ? 1 / Math.log2(df) : 1);
+      }
       const candidateTermIds = navigationCandidateTermIds(this.db, seedIds);
-      navigationScores = personalizedNavigationPageRank(
+      const rawScores = personalizedNavigationPageRank(
         this.db,
         seedIds,
         candidateTermIds,
         this.cfg,
+        seedWeights,
       ).scores;
+      for (const [termId, score] of rawScores) {
+        if (score <= 0) continue;
+        const df = termDocFreq.get(termId) ?? 1;
+        const dampened = df > 8 ? score / (1 + (df - 8) * 0.5) : score;
+        navigationScores.set(termId, dampened);
+      }
       graphMemories = getTurnMemoriesByIds(
         this.db,
         rankTurnMemoryIdsByNavigation(this.db, navigationScores),
         visibility,
       );
+      // When an embedding provider is active and direct semantic search found
+      // no matching turn, guard against an unrelated literal-seed false
+      // positive whose stored vector strongly contradicts the query.
+      if (queryVector && !directMemories.length && graphMemories.length) {
+        const threshold = this.cfg.semanticScoreThreshold ?? 0.7;
+        const contradictionFloor = Math.min(0.3, threshold * 0.5);
+        const vecScores = getTurnMemoryVectorScores(
+          this.db,
+          queryVector,
+          graphMemories.map(memory => memory.id),
+        );
+        graphMemories = graphMemories.filter(memory => {
+          const score = vecScores.get(memory.id);
+          return score === undefined || score >= contradictionFloor;
+        });
+      }
     }
     const turnMemories = this.mergeTurnMemoryRanks(directMemories, graphMemories, limit);
     if (turnMemories.length) {

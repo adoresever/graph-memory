@@ -10,6 +10,16 @@ import { createHash } from "crypto";
 function memoryVisibilitySql(alias, visibility) {
     if (!visibility)
         return { sql: "", params: [] };
+    if (visibility.sessionScope === "current") {
+        return {
+            sql: `AND ${alias}.session_id=? AND EXISTS (
+        SELECT 1 FROM gm_turn_memory_sources visible_source
+        WHERE visible_source.memory_id=${alias}.id
+          AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+      )`,
+            params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds])],
+        };
+    }
     return {
         sql: `AND (${alias}.session_id<>? OR EXISTS (
       SELECT 1 FROM gm_turn_memory_sources visible_source
@@ -22,6 +32,20 @@ function memoryVisibilitySql(alias, visibility) {
 function nodeVisibilitySql(visibility) {
     if (!visibility)
         return { sql: "", params: [] };
+    if (visibility.sessionScope === "current") {
+        return {
+            sql: `AND EXISTS (SELECT 1 FROM json_each(n.source_sessions) session WHERE session.value=?)
+        AND (
+          EXISTS (
+            SELECT 1 FROM gm_node_sources visible_source
+            WHERE visible_source.node_id=n.id
+              AND visible_source.message_id NOT IN (SELECT value FROM json_each(?))
+          )
+          OR (?=1 AND NOT EXISTS (SELECT 1 FROM gm_node_sources visible_source WHERE visible_source.node_id=n.id))
+        )`,
+            params: [visibility.currentSession, JSON.stringify([...visibility.visibleMessageIds]), Number(visibility.hasArchivedHistory)],
+        };
+    }
     return {
         sql: `AND (
       EXISTS (SELECT 1 FROM json_each(n.source_sessions) session WHERE session.value<>?)
@@ -681,11 +705,120 @@ function upsertNavigationTerm(db, text) {
     return id;
 }
 /**
+ * Pure structural meta-role placeholders (not domain semantics).
+ * Blocking these from acting as PPR super-hubs prevents unrelated turns from
+ * collapsing into one generic star around "user" / "assistant" / "system".
+ */
+const NAVIGATION_STRUCTURAL_NOISE = new Set([
+    "user",
+    "assistant",
+    "system",
+    "model",
+    "tool",
+    "program",
+    "none",
+    "null",
+    "n/a",
+    "unknown",
+    "用户",
+    "助手",
+    "系统",
+    "模型",
+    "工具",
+    "程序",
+    "无",
+    "当前会话",
+    "本轮",
+]);
+export function isStructuralNoiseTerm(text) {
+    const normalized = normalizedNavigationTerm(text);
+    return !normalized || NAVIGATION_STRUCTURAL_NOISE.has(normalized);
+}
+/**
+ * Deterministic structural hygiene for navigation triples: whitespace
+ * normalization, length bounds, self-loop/meta-role rejection, deduplication,
+ * and bounded fan-out per turn (max 8). No semantic rewriting.
+ */
+export function cleanNavigationTriples(triples, maxCount = 8) {
+    if (!Array.isArray(triples) || !triples.length)
+        return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of triples) {
+        if (out.length >= maxCount)
+            break;
+        const subject = String(item?.subject ?? "").trim().replace(/\s+/g, " ");
+        const predicate = String(item?.predicate ?? "").trim().replace(/\s+/g, " ");
+        const object = String(item?.object ?? "").trim().replace(/\s+/g, " ");
+        if (!subject || !predicate || !object)
+            continue;
+        if (subject.length > 80 || predicate.length > 40 || object.length > 80)
+            continue;
+        const normSubject = normalizedNavigationTerm(subject);
+        const normPredicate = normalizedNavigationTerm(predicate);
+        const normObject = normalizedNavigationTerm(object);
+        if (normSubject === normObject)
+            continue;
+        if (isStructuralNoiseTerm(normSubject) || isStructuralNoiseTerm(normObject))
+            continue;
+        const key = `${normSubject}\u0000${normPredicate}\u0000${normObject}`;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push({ subject, predicate, object });
+    }
+    return out;
+}
+/**
+ * Deterministic boundary-safe substring containment (ported from ChaTV's
+ * navigation index). Enforces ASCII identifier and numeric boundaries so
+ * "diff" never matches "different" or "my_diff_tool" and "90" never matches
+ * "9090", while preserving 2+ char CJK entities (e.g. "周会", "深海蓝",
+ * "品牌模板") and mixed terms ("使用diff对比").
+ */
+export function containsTermWithBoundary(normalizedText, normalizedTerm) {
+    if (!normalizedText || !normalizedTerm || normalizedTerm.length < 2)
+        return false;
+    const isAsciiIdent = (ch) => Boolean(ch && /^[a-z0-9_]$/iu.test(ch));
+    const isDigit = (ch) => Boolean(ch && /^[0-9]$/u.test(ch));
+    let from = 0;
+    while (from <= normalizedText.length - normalizedTerm.length) {
+        const idx = normalizedText.indexOf(normalizedTerm, from);
+        if (idx < 0)
+            return false;
+        const before = idx > 0 ? normalizedText[idx - 1] : undefined;
+        const after = idx + normalizedTerm.length < normalizedText.length
+            ? normalizedText[idx + normalizedTerm.length]
+            : undefined;
+        from = idx + 1;
+        if (isDigit(normalizedTerm[0]) && isDigit(before))
+            continue;
+        if (isDigit(normalizedTerm.at(-1)) && isDigit(after))
+            continue;
+        if (isAsciiIdent(normalizedTerm[0]) && isAsciiIdent(before))
+            continue;
+        if (isAsciiIdent(normalizedTerm.at(-1)) && isAsciiIdent(after))
+            continue;
+        return true;
+    }
+    return false;
+}
+/**
  * Atomically replace the navigation generated for one compact turn. The
- * model's subject/predicate/object values are stored verbatim after whitespace
- * normalization; the host applies no semantic gate or inferred relation.
+ * model's subject/predicate/object values pass deterministic structural
+ * hygiene (whitespace, self-loop, meta-role, length, dedup) with no semantic
+ * rewriting or inferred relations.
  */
 export function replaceNavigationTriples(db, memory, triples) {
+    for (const triple of triples) {
+        if (!triple.subject?.trim())
+            throw new TypeError("navigation term must not be empty");
+        if (!triple.object?.trim())
+            throw new TypeError("navigation term must not be empty");
+        if (!triple.predicate?.trim())
+            throw new TypeError("navigation predicate must not be empty");
+    }
+    const cleaned = cleanNavigationTriples(triples);
     db.exec("BEGIN");
     try {
         db.prepare("DELETE FROM gm_navigation_triples WHERE memory_id=?").run(memory.id);
@@ -694,13 +827,10 @@ export function replaceNavigationTriples(db, memory, triples) {
         (id, memory_id, session_id, subject_id, predicate, object_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-        for (const triple of triples) {
+        for (const triple of cleaned) {
             const subjectId = upsertNavigationTerm(db, triple.subject);
             const objectId = upsertNavigationTerm(db, triple.object);
-            const predicate = triple.predicate.trim().replace(/\s+/g, " ");
-            if (!predicate)
-                throw new TypeError("navigation predicate must not be empty");
-            insert.run(navigationTripleId(memory.id, subjectId, predicate, objectId), memory.id, memory.sessionId, subjectId, predicate, objectId, Date.now());
+            insert.run(navigationTripleId(memory.id, subjectId, triple.predicate, objectId), memory.id, memory.sessionId, subjectId, triple.predicate, objectId, Date.now());
         }
         db.exec("COMMIT");
     }
@@ -767,10 +897,12 @@ export function getNavigationTriplesForMemories(db, memoryIds, termScores) {
 /**
  * Resolve query seeds from the compact SPO index without another model call.
  * Summary vectors handle paraphrases; this path deliberately handles literal
- * entity/attribute mentions and preserves the graph's exact vocabulary.
+ * entity/attribute mentions with deterministic word/digit boundaries.
  */
-export function findNavigationSeedTermIds(db, query, memoryIds = []) {
+export function findNavigationSeedTermIds(db, query, memoryIds = [], options = {}) {
     const normalizedQuery = normalizedNavigationTerm(query);
+    const allowReverseMatch = options.allowReverseMatch ?? false;
+    const minTermLength = Math.max(2, options.minTermLength ?? 2);
     const seeds = [];
     const seen = new Set();
     const append = (id) => {
@@ -781,7 +913,20 @@ export function findNavigationSeedTermIds(db, query, memoryIds = []) {
     };
     if (normalizedQuery) {
         const rows = db.prepare("SELECT id, normalized FROM gm_navigation_terms ORDER BY updated_at DESC, id").all();
-        const literalMatches = rows.filter(row => normalizedQuery.includes(row.normalized) || row.normalized.includes(normalizedQuery));
+        const literalMatches = rows.filter(row => {
+            if (row.normalized.length < minTermLength)
+                return false;
+            if (isStructuralNoiseTerm(row.normalized))
+                return false;
+            if (containsTermWithBoundary(normalizedQuery, row.normalized))
+                return true;
+            if (allowReverseMatch
+                && normalizedQuery.length >= 3
+                && containsTermWithBoundary(row.normalized, normalizedQuery)) {
+                return true;
+            }
+            return false;
+        });
         // Prefer the most specific stored phrase. If both "ReleaseOrchestrator"
         // and "ReleaseOrchestrator addService" match, the shorter hub must not
         // expand unrelated memories. Independent terms remain separate seeds.
@@ -804,19 +949,156 @@ export function findNavigationSeedTermIds(db, query, memoryIds = []) {
         : [];
     if (fallbackIds.length) {
         const statement = db.prepare(`
-      SELECT subject_id, object_id
-      FROM gm_navigation_triples
-      WHERE memory_id=?
-      ORDER BY created_at, id
+      SELECT triple.subject_id, subject.normalized AS subject_norm,
+             triple.object_id, object.normalized AS object_norm
+      FROM gm_navigation_triples triple
+      JOIN gm_navigation_terms subject ON subject.id=triple.subject_id
+      JOIN gm_navigation_terms object ON object.id=triple.object_id
+      WHERE triple.memory_id=?
+      ORDER BY triple.created_at, triple.id
     `);
         for (const memoryId of fallbackIds) {
             for (const row of statement.all(memoryId)) {
-                append(String(row.subject_id));
-                append(String(row.object_id));
+                if (!isStructuralNoiseTerm(String(row.subject_norm ?? ""))) {
+                    append(String(row.subject_id));
+                }
+                if (!isStructuralNoiseTerm(String(row.object_norm ?? ""))) {
+                    append(String(row.object_id));
+                }
             }
         }
     }
     return seeds;
+}
+/**
+ * Count how many distinct turn memories reference each navigation term.
+ * Used for deterministic IDF/hub dampening in PPR so generic high-degree
+ * terms never drown out specific multi-hop entity chains.
+ */
+export function getNavigationTermDocFreq(db) {
+    const rows = db.prepare("SELECT memory_id, subject_id, object_id FROM gm_navigation_triples").all();
+    const byTerm = new Map();
+    for (const row of rows) {
+        const memId = String(row.memory_id);
+        for (const termId of [String(row.subject_id), String(row.object_id)]) {
+            let set = byTerm.get(termId);
+            if (!set) {
+                set = new Set();
+                byTerm.set(termId, set);
+            }
+            set.add(memId);
+        }
+    }
+    const counts = new Map();
+    for (const [termId, set] of byTerm)
+        counts.set(termId, set.size);
+    return counts;
+}
+/**
+ * Compute exact cosine similarity between `queryVec` and the stored turn
+ * vectors for a specific subset of `memoryIds`. Memories without a stored
+ * vector are omitted from the returned map.
+ */
+export function getTurnMemoryVectorScores(db, queryVec, memoryIds) {
+    const scores = new Map();
+    if (!memoryIds.length)
+        return scores;
+    const query = new Float32Array(queryVec);
+    const queryNorm = vectorNorm(query);
+    if (queryNorm === 0)
+        return scores;
+    const stmt = db.prepare("SELECT embedding FROM gm_turn_vectors WHERE memory_id=?");
+    for (const id of memoryIds) {
+        const row = stmt.get(id);
+        if (!row?.embedding)
+            continue;
+        const score = cosineSimilarity(query, queryNorm, row.embedding);
+        if (Number.isFinite(score))
+            scores.set(id, score);
+    }
+    return scores;
+}
+/** Fetch one turn memory by its opaque id (for Layer-2 active pull). */
+export function getTurnMemoryById(db, memoryId) {
+    const row = db.prepare("SELECT * FROM gm_turn_memories WHERE id=?").get(memoryId);
+    return row ? toTurnMemory(db, row) : null;
+}
+/** Fetch one turn memory by (sessionId, turnIndex) for Layer-2 active pull. */
+export function getTurnMemoryBySessionTurn(db, sessionId, turnIndex) {
+    const row = db.prepare(`
+    SELECT tm.*
+    FROM gm_turn_memories tm
+    JOIN gm_turn_memory_sources src ON src.memory_id=tm.id
+    WHERE tm.session_id=? AND src.turn_index=?
+    ORDER BY tm.updated_at DESC, tm.id
+    LIMIT 1
+  `).get(sessionId, turnIndex);
+    return row ? toTurnMemory(db, row) : null;
+}
+/**
+ * Fast (<5ms) high-density topic map of the navigation graph for active agent
+ * orientation when no query has been issued yet.
+ */
+export function listNavigationTopics(db, options = {}) {
+    const limit = Math.max(1, Math.min(50, options.limit ?? 12));
+    const samplesPerTopic = Math.max(1, Math.min(5, options.samplesPerTopic ?? 2));
+    const sessionFilter = options.sessionId?.trim();
+    const rows = (sessionFilter
+        ? db.prepare(`
+        SELECT t.id, t.normalized, t.display_text, t.community_id, t.updated_at,
+               COUNT(DISTINCT tr.memory_id) AS memory_count
+        FROM gm_navigation_terms t
+        JOIN gm_navigation_triples tr ON tr.subject_id=t.id OR tr.object_id=t.id
+        WHERE tr.session_id=?
+        GROUP BY t.id
+        ORDER BY memory_count DESC, t.updated_at DESC, t.id
+        LIMIT ?
+      `).all(sessionFilter, limit * 2)
+        : db.prepare(`
+        SELECT t.id, t.normalized, t.display_text, t.community_id, t.updated_at,
+               COUNT(DISTINCT tr.memory_id) AS memory_count
+        FROM gm_navigation_terms t
+        JOIN gm_navigation_triples tr ON tr.subject_id=t.id OR tr.object_id=t.id
+        GROUP BY t.id
+        ORDER BY memory_count DESC, t.updated_at DESC, t.id
+        LIMIT ?
+      `).all(limit * 2));
+    const memStmt = db.prepare(`
+    SELECT DISTINCT tm.id, tm.session_id, tm.summary, tm.outcome, tm.updated_at,
+           (SELECT MIN(src.turn_index) FROM gm_turn_memory_sources src WHERE src.memory_id=tm.id) AS turn_index
+    FROM gm_navigation_triples tr
+    JOIN gm_turn_memories tm ON tm.id=tr.memory_id
+    WHERE (tr.subject_id=? OR tr.object_id=?)
+      ${sessionFilter ? "AND tm.session_id=?" : ""}
+    ORDER BY tm.updated_at DESC, tm.id
+    LIMIT ?
+  `);
+    const entries = [];
+    for (const row of rows) {
+        if (entries.length >= limit)
+            break;
+        if (isStructuralNoiseTerm(row.normalized))
+            continue;
+        const sampleRows = (sessionFilter
+            ? memStmt.all(row.id, row.id, sessionFilter, samplesPerTopic)
+            : memStmt.all(row.id, row.id, samplesPerTopic));
+        entries.push({
+            termId: String(row.id),
+            term: String(row.display_text),
+            communityId: row.community_id ? String(row.community_id) : null,
+            memoryCount: Number(row.memory_count),
+            updatedAt: Number(row.updated_at),
+            sampleMemories: sampleRows.map(m => ({
+                memoryId: String(m.id),
+                sessionId: String(m.session_id),
+                turnIndex: m.turn_index === null || m.turn_index === undefined ? null : Number(m.turn_index),
+                summary: String(m.summary),
+                outcome: m.outcome,
+                updatedAt: Number(m.updated_at),
+            })),
+        });
+    }
+    return entries;
 }
 /**
  * A community is a local candidate scope, never prompt content by itself.
