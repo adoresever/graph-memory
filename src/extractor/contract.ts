@@ -12,9 +12,18 @@ const OutcomeSchema = Type.String({
 });
 
 const NavigationTripleSchema = Type.Object({
-  subject: Type.String({ minLength: 1, description: "Concrete searchable subject phrase." }),
-  predicate: Type.String({ minLength: 1, description: "Short relation phrase." }),
-  object: Type.String({ minLength: 1, description: "Concrete searchable object phrase." }),
+  subject: Type.String({
+    minLength: 1,
+    description: "Short reusable entity, module, file, tool, or parameter anchor (not a full clause).",
+  }),
+  predicate: Type.String({
+    minLength: 1,
+    description: "Concise 2-6 word/char relation label.",
+  }),
+  object: Type.String({
+    minLength: 1,
+    description: "Short reusable entity, dependency, config key, or concrete value (keep pass/fail status in outcome/summary).",
+  }),
 }, { additionalProperties: false });
 
 /**
@@ -29,11 +38,11 @@ const NavigationTripleSchema = Type.Object({
 export const GRAPH_EXTRACTION_SCHEMA = Type.Object({
   summary: Type.String({
     minLength: 1,
-    description: "Required one-sentence, self-contained summary of the current dialogue turn.",
+    description: "Compact 25-50 char one-sentence index card starting with the concrete subject and new decision, root cause, or value.",
   }),
   outcome: OutcomeSchema,
   triples: Type.Array(NavigationTripleSchema, {
-    description: "Required SPO relations derived only from summary; use an empty array when none are explicit.",
+    description: "1-4 concise new-fact anchor triples (concrete entity -> relation -> entity/value); use [] for chitchat or pure recaps of prior turns.",
   }),
 }, { additionalProperties: false });
 
@@ -47,7 +56,7 @@ export const GRAPH_EXTRACTION_TOOL_NAME = "submit_result";
 
 export const GRAPH_EXTRACTION_TOOL = Object.freeze({
   name: GRAPH_EXTRACTION_TOOL_NAME,
-  description: "Submit exactly the three required fields summary, outcome, and triples. Derive zero or more subject-predicate-object triples only from the summary; triples must be [] when no relation is explicit. Emit no text.",
+  description: "Submit exactly the three required fields summary, outcome, and triples. Emit 0-5 concise anchor triples for cross-turn lookup, or [] when none apply. Emit no text.",
   parameters: GRAPH_EXTRACTION_SCHEMA,
 });
 

@@ -464,4 +464,40 @@ describe("DSH layered recallMode, recallScope, and active-pull navigation tools"
     expect(scopedOut.messages).toHaveLength(1); // Cross-session Nginx blocked!
     for (const d of scopedHost.disposers) await d();
   });
+
+  it("falls back directly to DSH native session log by (session, turn) when a turn is unextracted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gm-dsh-native-read-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "memory.db");
+
+    const host = createMockDshHost();
+    applyDsh(host.ctx as any, {
+      dbPath,
+      extractionEnabled: false,
+      contextCompactionEnabled: false,
+      recallMode: "active-only",
+    });
+    expect(host.sections[0]?.interpolate).toBe(false);
+
+    const events = [
+      { type: "turn/start", seq: 0, data: { turn: 1 } },
+      { type: "user/message", seq: 1, surfaceOp: "append", data: { source: { kind: "user" }, content: [{ type: "text", text: "第一轮问题：端口设多少？" }] } },
+      { type: "assistant/message", seq: 2, surfaceOp: "append", data: { message: { content: [{ type: "text", text: "第一轮回答：设成 9090。" }] } } },
+      { type: "turn/end", seq: 3, data: { turn: 1, reason: { kind: "completed" } } },
+      { type: "turn/start", seq: 4, data: { turn: 2 } },
+      { type: "user/message", seq: 5, surfaceOp: "append", data: { source: { kind: "user" }, content: [{ type: "text", text: "第二轮问题：顺便查下缓存" }] } },
+      { type: "assistant/message", seq: 6, surfaceOp: "append", data: { message: { content: [{ type: "text", text: "第二轮回答：缓存开启。" }] } } },
+      { type: "turn/end", seq: 7, data: { turn: 2, reason: { kind: "completed" } } },
+    ];
+    const agent = host.attachAgent("sess-live", events, [1, 2, 5, 6]);
+
+    // Turn #1 is NOT in SQLite at all, yet gm_read_turn reads exact Turn #1 without bleeding into Turn #2
+    const turn1 = await host.tools.get("gm_read_turn").execute({ turn: 1 }, { agent });
+    expect(turn1).toContain("Session: sess-live (turn #1, seq 1..2, live DSH log)");
+    expect(turn1).toContain("第一轮问题：端口设多少？");
+    expect(turn1).toContain("第一轮回答：设成 9090。");
+    expect(turn1).not.toContain("第二轮回答");
+
+    for (const d of host.disposers) await d();
+  });
 });

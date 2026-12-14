@@ -32,17 +32,17 @@ export function normalizeExtractionContent(value: unknown): string {
 // ─── 提取 System Prompt ─────────────────────────────────────────
 
 
-const EXTRACT_SYS = `你是对话历史导航抽取器：把本轮已完成对话提炼为一条高信息密度单句摘要、明确状态与具名导航三元组，供跨轮快速定位原始问答（原始消息是事实权威，本索引仅作导航线索）。
+const EXTRACT_SYS = `你是高密度对话导航索引器：完整原话已按原生轮号保存在会话日志中，你的职责是为本轮新增信息提炼一张紧凑导航卡片与极精炼的实体路标，让未来检索毫秒级跳回本轮原话。
 
-【证据边界】
-- Previous Turn Summaries：仅用于还原「这个／上一个／它／按刚才方案」等代词指向的具体对象真名，本身属于更早轮次。
-- Current Turn：本轮唯一事实来源，聚焦具体项目、模块、工具、实体、决策与结论，细则留给原始问答。
+【证据与增量边界】
+- Previous Turn Summaries：前轮已建好索引的既定背景，仅用于把本轮代词（「它」「这个」「按刚才方案」）还原成对象真名，不重复给前轮旧结论再建路标。
+- Current Turn：本轮唯一事实来源，只提炼本轮新增或变更的核心对象、决定、根因与关键参数值。
 
-【推演与产出】
-1. 核清实况：先结合 Previous Turn Summaries 还原代词指向，再对照 Current Turn 分清「本轮要做什么或定下什么」「哪些已落地」「哪些仍待推进」。
-2. summary（必填）：用与用户一致的语言写成独立完整的一句话（六十字上下），写明具体对象真名、核心决定或结果状态。
-3. outcome（必填）：按最终回答明确报告的实况选择 completed、partial、failed、informational、unknown 之一。
-4. triples（必填数组，最多 8 条去重）：仅当本轮出现具体具名对象、模块／文件／工具关系、明确配置值或约束偏好时，从 summary 提炼 {subject, predicate, object}；subject 与 object 使用简洁稳定的核心名词短语、标识符或具体取值（如项目名、模块名、文件名、参数值），把动作、判定与结果状态留在 predicate、outcome 与 summary 中，使每个节点跨轮可直接复用；本轮纯寒暄或无明确具名关系时返回 []。
+【四步推演】
+1. 辨增量与真名：对照前轮摘要还原代词，分清哪些是本轮新增／变更的硬事实，哪些只是寒暄、致谢或对前轮的复述收尾。
+2. 写 summary（必填，高密度电报体一句，约 25–50 字，与用户同语种）：以核心对象真名开头，直接写明本轮新增决定／根因／关键值（省去「用户问了…」「未做核验」等过程修饰壳子），让人扫一眼即决定是否按轮号回取原话。
+3. 判 outcome（必填）：按最终回答明确呈现的客观结果选 completed、partial、failed、informational、unknown 之一。
+4. 选 triples（必填数组，每轮通常 1–3 条、最多 4 条去重；纯寒暄或仅复述前轮时直接返回 []）：只挑未来聊到时最可能顺着跳回本轮的实体路标 {subject, predicate, object}——subject 必须是具体项目／服务／模块／文件／配置真名（如 OrderService、SQLite、TypeBox Value.Check），predicate 用 2–5 字短关系（如 发布端口、依赖、缺少、漏校验），object 只留可复用的依赖实体、技术专名或具体取值（如 9090、5000、enum、VPN Gate）；效果评价、成败状态、数量描述与因果展开全部留在 summary 与 outcome 中。
 
 仅调用一次 submit_result 提交包含 summary、outcome、triples 三个顶层字段的 JSON。`;
 

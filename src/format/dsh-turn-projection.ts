@@ -125,7 +125,9 @@ export function projectDshCompletedTurnMemory(
   let finalAnswer = "";
   for (let seq = startSeq + 1; seq < Math.min(endSeq, events.length); seq += 1) {
     const event = events[seq];
-    if (!event || event.surfaceOp && event.surfaceOp !== "append") continue;
+    if (!event) continue;
+    if (event.type === "turn/end" || event.type === "turn/start") break;
+    if (event.surfaceOp && event.surfaceOp !== "append") continue;
     if (questionSeq < 0 && event.type === "user/message" && event.data?.source?.kind === "user") {
       const text = visibleText(event.data.content);
       if (text) {

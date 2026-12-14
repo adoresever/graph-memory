@@ -23,7 +23,11 @@ import { detectCommunities, detectNavigationCommunities } from "./src/graph/comm
 import { DEFAULT_CONFIG } from "./src/types.js";
 import { messageRetentionPolicyRevision, normalizeMessageRetentionPolicy, runMessageRetention, } from "./src/store/retention.js";
 export const name = "graph-memory-dsh";
-export const inject = ["tools", "llm", "systemPrompt", "agentLoop", "agents", "sessions", "credentials", "tokenMeter"];
+// Only require services guaranteed across web, desktop, sdk, and headless DSH
+// profiles. Optional services (credentials, tokenMeter, sessionQuery) are read
+// dynamically through ctx.get(...) so headless/sdk-minimal profiles activate
+// cleanly without blocking on an intentionally disabled credentials store.
+export const inject = ["tools", "llm", "systemPrompt", "agentLoop", "agents", "sessions"];
 const HOST = "dsh";
 function sessionKey(id) {
     return `${HOST}:${String(id)}`;
@@ -96,6 +100,10 @@ export function apply(ctx, input = {}) {
     if (input.llmMaxTokens !== undefined && (!Number.isInteger(input.llmMaxTokens) || input.llmMaxTokens < 1)) {
         throw new TypeError(`[graph-memory] llmMaxTokens must be a positive integer when explicitly configured, received ${String(input.llmMaxTokens)}`);
     }
+    const shutdownDrainTimeoutMs = input.shutdownDrainTimeoutMs ?? 0;
+    if (!Number.isInteger(shutdownDrainTimeoutMs) || shutdownDrainTimeoutMs < 0) {
+        throw new TypeError(`[graph-memory] shutdownDrainTimeoutMs must be a non-negative integer, received ${String(shutdownDrainTimeoutMs)}`);
+    }
     if ((input.llmProvider === undefined) !== (input.llmModel === undefined)) {
         throw new TypeError("[graph-memory] llmProvider and llmModel must be configured together");
     }
@@ -110,7 +118,11 @@ export function apply(ctx, input = {}) {
     const embedding = input.embedding ? {
         ...input.embedding,
         apiKeyResolver: credentialRef
-            ? async () => (await ctx.credentials.resolve(credentialRef))?.value
+            ? async () => {
+                const creds = typeof ctx.get === "function" ? ctx.get("credentials") : ctx.credentials;
+                const resolved = creds ? (await creds.resolve(credentialRef))?.value : undefined;
+                return resolved || process.env[credentialRef];
+            }
             : undefined,
     } : undefined;
     const config = {
@@ -127,6 +139,7 @@ export function apply(ctx, input = {}) {
     const recaller = new Recaller(db, config);
     const latestRoute = new Map();
     const extractChain = new Map();
+    const pendingEmbedWrites = new Set();
     const turnCounts = new Map();
     const embeddingConfigured = Boolean(input.embedding?.apiKeyEnv || input.embedding?.baseURL || input.embedding?.baseUrl);
     let embeddingState = embeddingConfigured ? "initializing" : "fts-only";
@@ -157,18 +170,18 @@ export function apply(ctx, input = {}) {
     };
     const embeddingReady = embeddingConfigured
         ? createEmbedFn(embedding).then(async (embed) => {
-            if (embed && !closing) {
+            if (embed && !abortingExtraction) {
                 const fingerprint = [input.embedding?.baseURL ?? input.embedding?.baseUrl ?? "openai", input.embedding?.model ?? "default", input.embedding?.dimensions ?? "default"].join("|");
                 recaller.setEmbedFn(embed, fingerprint);
                 embeddingState = "vector-ready";
                 for (const node of allActiveNodes(db)) {
-                    if (closing)
+                    if (abortingExtraction)
                         break;
                     await recaller.syncEmbed(node);
                 }
                 ctx.logger.info("[graph-memory] DSH vector recall ready");
             }
-            else if (!closing) {
+            else if (!abortingExtraction) {
                 embeddingState = "degraded";
                 ctx.logger.warn("[graph-memory] DSH embedding unavailable; using FTS5 recall");
             }
@@ -296,7 +309,11 @@ export function apply(ctx, input = {}) {
         const navigationCommunities = detectNavigationCommunities(db);
         // Extraction does not wait for provider initialization, but the summary
         // must still be embedded once that shared initialization completes.
-        void embeddingReady.then(() => recaller.syncTurnMemoryEmbed(turnMemory));
+        const embedJob = embeddingReady
+            .then(() => (abortingExtraction ? undefined : recaller.syncTurnMemoryEmbed(turnMemory)))
+            .catch(() => undefined)
+            .finally(() => { pendingEmbedWrites.delete(embedJob); });
+        pendingEmbedWrites.add(embedJob);
         ctx.logger.info(`[graph-memory] DSH stored one turn summary and ${result.triples.length} navigation triples ` +
             `(${navigationCommunities.count} local communities)`);
     }
@@ -701,6 +718,7 @@ export function apply(ctx, input = {}) {
         ctx.systemPrompt.section({
             name: "tool:graph-memory-navigation",
             ...(order === undefined ? {} : { order }),
+            interpolate: false,
             text: [
                 "## Graph Memory 历史对话导航",
                 "Graph Memory 为窗口外已归档轮次与历史会话维护轻量的两层导航索引，坐标直接对应 DSH 会话原生的 `session` / `turn` / `seq`。",
@@ -809,25 +827,59 @@ export function apply(ctx, input = {}) {
             const rawSession = typeof args?.sessionId === "string" && args.sessionId.trim()
                 ? args.sessionId.trim()
                 : (activeId !== undefined ? String(activeId) : "");
+            const cleanRawSession = rawSession.startsWith(`${HOST}:`) ? rawSession.slice(HOST.length + 1) : rawSession;
             const memory = requestedId
                 ? getTurnMemoryById(db, requestedId)
-                : (rawSession && requestedTurn !== undefined
-                    ? getTurnMemoryBySessionTurn(db, rawSession.startsWith(`${HOST}:`) ? rawSession : sessionKey(rawSession), requestedTurn)
+                : (cleanRawSession && requestedTurn !== undefined
+                    ? getTurnMemoryBySessionTurn(db, sessionKey(cleanRawSession), requestedTurn)
                     : null);
-            if (!memory)
-                return "Turn memory not found for the given pointer.";
+            const resolveNativeDshTurn = (targetSessionId, targetTurn) => {
+                if (!targetSessionId || targetTurn === undefined)
+                    return null;
+                const liveSession = (exec?.agent?.session && String(exec.agent.session.id) === targetSessionId)
+                    ? exec.agent.session
+                    : (typeof ctx.get === "function" ? ctx.get("sessions")?.get?.(targetSessionId) : undefined);
+                if (!liveSession)
+                    return null;
+                return projectDshCompletedTurnMemory(liveSession, targetTurn);
+            };
+            if (!memory) {
+                const nativeTurn = resolveNativeDshTurn(cleanRawSession, requestedTurn);
+                if (!nativeTurn)
+                    return "Turn memory not found for the given pointer.";
+                return [
+                    `Session: ${cleanRawSession} (turn #${nativeTurn.turn}, seq ${nativeTurn.questionSeq}..${nativeTurn.finalAnswerSeq}, live DSH log)`,
+                    `[USER turn #${nativeTurn.turn} seq=${nativeTurn.questionSeq}]\n${nativeTurn.userQuestion}`,
+                    `[ASSISTANT turn #${nativeTurn.turn} seq=${nativeTurn.finalAnswerSeq}]\n${nativeTurn.finalAnswer}`,
+                ].join("\n\n");
+            }
             const messages = getTurnMemorySourceMessages(db, memory.id);
             const triples = getNavigationTriplesForMemories(db, [memory.id]);
             const rawSid = memory.sessionId.startsWith(`${HOST}:`) ? memory.sessionId.slice(HOST.length + 1) : memory.sessionId;
             const turnNums = memory.sources.map(s => s.turnIndex).filter(Number.isInteger);
-            const turnHeader = turnNums.length ? `turn #${Math.min(...turnNums)}` : "turn ?";
+            const primaryTurn = turnNums.length ? Math.min(...turnNums) : requestedTurn;
+            const turnHeader = primaryTurn !== undefined ? `turn #${primaryTurn}` : "turn ?";
+            const seqNums = memory.sources
+                .map(s => (s.messageId.startsWith(`${HOST}:${rawSid}:`) ? Number(s.messageId.slice(`${HOST}:${rawSid}:`.length)) : NaN))
+                .filter(Number.isInteger);
+            const seqHeader = seqNums.length ? `, seq ${Math.min(...seqNums)}..${Math.max(...seqNums)}` : "";
             const navLines = triples.length
                 ? `\nNavigation:\n${triples.map(t => `- ${t.subject} —${t.predicate}→ ${t.object}`).join("\n")}`
                 : "";
-            const body = messages.length
-                ? messages.map(m => `[${m.role.toUpperCase()} turn #${m.turnIndex}]\n${m.text}`).join("\n\n")
-                : "(original source messages were pruned by retention policy)";
-            return `Session: ${rawSid} (${turnHeader}, memoryId=${memory.id})\nOutcome: ${memory.outcome}\nSummary: ${memory.summary}${navLines}\n\n${body}`;
+            let body = "";
+            if (messages.length) {
+                body = messages.map(m => `[${m.role.toUpperCase()} turn #${m.turnIndex}]\n${m.text}`).join("\n\n");
+            }
+            else {
+                const nativeTurn = resolveNativeDshTurn(rawSid, primaryTurn);
+                body = nativeTurn
+                    ? [
+                        `[USER turn #${nativeTurn.turn} seq=${nativeTurn.questionSeq}]\n${nativeTurn.userQuestion}`,
+                        `[ASSISTANT turn #${nativeTurn.turn} seq=${nativeTurn.finalAnswerSeq}]\n${nativeTurn.finalAnswer}`,
+                    ].join("\n\n")
+                    : "(original source messages were pruned by retention policy)";
+            }
+            return `Session: ${rawSid} (${turnHeader}${seqHeader}, memoryId=${memory.id})\nOutcome: ${memory.outcome}\nSummary: ${memory.summary}${navLines}\n\n${body}`;
         },
     });
     registerAssistantTool({
@@ -958,6 +1010,25 @@ export function apply(ctx, input = {}) {
     });
     ctx.effect(() => async () => {
         closing = true;
+        // Optionally let in-flight extraction and turn-vector writes finish
+        // gracefully (useful for one-shot headless CLI turns) before aborting.
+        if (shutdownDrainTimeoutMs > 0 && (extractChain.size > 0 || pendingEmbedWrites.size > 0)) {
+            let timer;
+            const drainAll = async () => {
+                if (extractChain.size > 0)
+                    await Promise.allSettled([...extractChain.values()]);
+                if (pendingEmbedWrites.size > 0)
+                    await Promise.allSettled([...pendingEmbedWrites]);
+            };
+            await Promise.race([
+                drainAll(),
+                new Promise(resolve => {
+                    timer = setTimeout(resolve, shutdownDrainTimeoutMs);
+                }),
+            ]);
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
         abortingExtraction = true;
         // Shutdown never starts maintenance requests. Pending turns remain durable
         // for startup recovery when a fixed extraction route exists, or an explicit
@@ -965,7 +1036,7 @@ export function apply(ctx, input = {}) {
         for (const controller of activeExtractionControllers) {
             controller.abort(new Error("[graph-memory] extraction stopped with the DSH plugin"));
         }
-        await Promise.allSettled([...extractChain.values()]);
+        await Promise.allSettled([...extractChain.values(), ...pendingEmbedWrites]);
         latestRoute.clear();
         turnCounts.clear();
         pendingTurnProjections.clear();
