@@ -32,34 +32,19 @@ export function normalizeExtractionContent(value: unknown): string {
 // ─── 提取 System Prompt ─────────────────────────────────────────
 
 
-const EXTRACT_SYS = `【任务】
-把一个已完成的对话轮转换为一句摘要和零条或多条主语—谓词—宾语关系。
+const EXTRACT_SYS = `你是高密度对话导航索引器：完整原话已按原生轮号保存在会话日志中，你的职责是为本轮新增信息提炼一张紧凑导航卡片与极精炼的实体路标，让未来检索毫秒级跳回本轮原话。
 
-【输入】
-- Current Turn 是本轮唯一事实来源，只含用户输入和最终可见回答。
-- Previous Turn Summaries 仅用于消解代词、省略和“继续上一个”等指代，不能作为本轮事实重复输出。
+【证据与增量边界】
+- Previous Turn Summaries：前轮已建好索引的既定背景，仅用于把本轮代词（「它」「这个」「按刚才方案」）还原成对象真名，不重复给前轮旧结论再建路标。
+- Current Turn：本轮唯一事实来源，只提炼本轮新增或变更的核心对象、决定、根因与关键参数值。
 
-【处理原则】
-1. summary 用一句简短、自包含的话写清本轮对象、结论和最终回答明确报告的完成情况；不复述过程，不添加输入未表达的信息。
-2. outcome 按最终回答选择 completed、partial、failed、informational、unknown 之一。
-3. triples 只从 summary 拆分。subject 和 object 使用具体可检索短语，predicate 使用简短自然语言；没有明确关系时使用空数组，不补充、不猜测。
+【四步推演】
+1. 辨增量与真名：对照前轮摘要还原代词，分清哪些是本轮新增／变更的硬事实，哪些只是寒暄、致谢或对前轮的复述收尾。
+2. 写 summary（必填，高密度电报体一句，约 25–50 字，与用户同语种）：以核心对象真名开头，直接写明本轮新增决定／根因／关键值（省去「用户问了…」「未做核验」等过程修饰壳子），让人扫一眼即决定是否按轮号回取原话。
+3. 判 outcome（必填）：按最终回答明确呈现的客观结果选 completed、partial、failed、informational、unknown 之一。
+4. 选 triples（必填数组，每轮通常 1–3 条、最多 4 条去重；纯寒暄或仅复述前轮时直接返回 []）：只挑未来聊到时最可能顺着跳回本轮的实体路标 {subject, predicate, object}——subject 必须是具体项目／服务／模块／文件／配置真名（如 OrderService、SQLite、TypeBox Value.Check），predicate 用 2–5 字短关系（如 发布端口、依赖、缺少、漏校验），object 只留可复用的依赖实体、技术专名或具体取值（如 9090、5000、enum、VPN Gate）；效果评价、成败状态、数量描述与因果展开全部留在 summary 与 outcome 中。
 
-【输出合同】
-只调用 submit_result 一次。参数对象必须且只能包含 summary、outcome、triples 三个顶层字段，三个字段都不能省略。不要输出解释或正文。
-
-示例一：
-输入：用户要求把周会改到周四；最终回答确认日程已更新。
-输出：{"summary":"周会已改到周四，日程已更新。","outcome":"completed","triples":[{"subject":"周会","predicate":"改到","object":"周四"}]}
-
-示例二：
-前一轮摘要为“季度报告已完成初稿”。本轮用户说“继续这个”，最终回答说“已完成数据复核”。
-输出：{"summary":"季度报告初稿已完成数据复核。","outcome":"completed","triples":[{"subject":"季度报告初稿","predicate":"完成","object":"数据复核"}]}
-
-示例三：
-输入只确认稍后继续讨论，没有新结论。
-输出：{"summary":"本轮确认稍后继续讨论，未产生新结论。","outcome":"informational","triples":[]}
-
-调用前自检：参数是否恰好包含三个顶层字段；outcome 是否属于枚举；没有关系时 triples 是否仍明确写为 []。`;
+仅调用一次 submit_result 提交包含 summary、outcome、triples 三个顶层字段的 JSON。`;
 
 // ─── 提取 User Prompt ───────────────────────────────────────────
 

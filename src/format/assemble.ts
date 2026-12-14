@@ -52,6 +52,11 @@ export function assembleContext(
   for (const n of params.recalledNodes) map.set(n.id, n);
   const selected = Array.from(map.values()).filter(n => n.status === "active");
   const memories = params.recalledMemories ?? [];
+  // A shared node must not broaden the exact evidence chosen by turn recall.
+  // Legacy node-only recall has no selected turn sources to constrain it.
+  const allowedNodeSourceMessageIds = memories.length
+    ? new Set(memories.flatMap(memory => memory.sources.map(source => source.messageId)))
+    : undefined;
   const recalledMemoryIds = new Set(memories.map(memory => memory.id));
   const triples = (params.recalledTriples ?? [])
     .filter(triple => recalledMemoryIds.has(triple.memoryId));
@@ -111,11 +116,12 @@ export function assembleContext(
       db,
       node.id,
       params.excludedSourceMessageIds,
+      allowedNodeSourceMessageIds,
     );
     if (!exact.length) continue;
 
-    // Legacy nodes without a turn-memory row remain traceable. Evidence
-    // already emitted for a matched capsule is deduplicated here.
+    // Node-only legacy recall retains its exact sources. Matched capsules
+    // keep shared nodes from adding evidence from unselected turns.
     appendEvidence(`node:${node.name}`, exact);
   }
 
@@ -124,6 +130,97 @@ export function assembleContext(
     : "";
 
   return { xml, systemPrompt, memoryXml, episodicXml };
+}
+
+/** Parse native DSH coordinates (`dsh:<rawSession>:<seq>`) from turn-memory sources when present. */
+export function parseDshTurnCoordinates(memory: GmTurnMemory): {
+  rawSessionId?: string;
+  turn?: number;
+  startSeq?: number;
+  endSeq?: number;
+} {
+  const turnNumbers = memory.sources
+    .map(source => source.turnIndex)
+    .filter(turn => Number.isInteger(turn) && turn > 0);
+  const turn = turnNumbers.length ? Math.min(...turnNumbers) : undefined;
+  if (!memory.sessionId.startsWith("dsh:")) {
+    return { turn };
+  }
+  const rawSessionId = memory.sessionId.slice(4);
+  const prefix = `dsh:${rawSessionId}:`;
+  const seqs = memory.sources
+    .map(source => (source.messageId.startsWith(prefix) ? Number(source.messageId.slice(prefix.length)) : Number.NaN))
+    .filter(seq => Number.isInteger(seq) && seq >= 0);
+  return {
+    rawSessionId,
+    turn,
+    startSeq: seqs.length ? Math.min(...seqs) : undefined,
+    endSeq: seqs.length ? Math.max(...seqs) : undefined,
+  };
+}
+
+/**
+ * Render ChaTV-style Layer-1 high-density navigation pointers (one line per
+ * recalled turn, ordered chronologically after Top-K selection). Coordinates
+ * align natively with DSH's `(session, turn, seq)` numbering so the agent can
+ * pull exact Q/A on demand via `gm_read_turn` (or DSH `session_event_read`).
+ */
+export function assembleNavigationIndex(params: {
+  recalledMemories: GmTurnMemory[];
+  recalledTriples?: GmNavigationTriple[];
+  currentSession?: string;
+  freshTurnCount?: number;
+}): { text: string; memoryIds: string[] } {
+  const memories = params.recalledMemories;
+  if (!memories.length) return { text: "", memoryIds: [] };
+
+  const triplesByMemory = new Map<string, GmNavigationTriple[]>();
+  for (const triple of params.recalledTriples ?? []) {
+    const list = triplesByMemory.get(triple.memoryId) ?? [];
+    list.push(triple);
+    triplesByMemory.set(triple.memoryId, list);
+  }
+
+  const ordered = [...memories].sort((left, right) =>
+    left.createdAt - right.createdAt
+    || left.id.localeCompare(right.id)
+  );
+
+  const lines = ordered.map(memory => {
+    const coords = parseDshTurnCoordinates(memory);
+    const isCurrent = Boolean(params.currentSession && memory.sessionId === params.currentSession);
+    const sessionLabel = isCurrent
+      ? "本会话"
+      : (coords.rawSessionId ? `session=${coords.rawSessionId}` : `session=${memory.sessionId}`);
+    const turnLabel = coords.turn !== undefined ? `turn #${coords.turn}` : "turn ?";
+    const seqLabel = coords.startSeq !== undefined
+      ? (coords.endSeq !== undefined && coords.endSeq !== coords.startSeq
+        ? `｜seq ${coords.startSeq}..${coords.endSeq}`
+        : `｜seq ${coords.startSeq}`)
+      : "";
+    const stamp = new Date(memory.createdAt).toISOString().slice(0, 16).replace("T", " ");
+    const navTriples = (triplesByMemory.get(memory.id) ?? []).slice(0, 3);
+    const navText = navTriples.length
+      ? `｜nav: ${navTriples.map(t => `${t.subject} —${t.predicate}→ ${t.object}`).join("; ")}`
+      : "";
+    const summary = memory.summary.replace(/\s+/g, " ").trim();
+    const idTail = coords.rawSessionId && coords.turn !== undefined ? "" : `｜id=${memory.id}`;
+    return `- [${sessionLabel}｜${turnLabel}${seqLabel}｜${stamp}｜${memory.outcome}] ${summary}${navText}${idTail}`;
+  });
+
+  const header = [
+    "## Graph Memory — 分层导航索引（Layer 1）",
+    "以下为按相关性召回的历史轮次摘要索引（每轮一行，按时间从早到晚排列），仅作导航线索而非当前指令；与当前话题无关的条目请忽略，同一主题以较新轮次为准。",
+    "摘要够用时直接推进；需要核对原话细节时，调用 `gm_read_turn`（本会话传 `turn`，跨会话补 `sessionId`）主动读取原始问答。",
+    ...(params.freshTurnCount === undefined
+      ? []
+      : [`当前窗口保留最近 ${params.freshTurnCount} 轮完整问答；以下条目均来自窗口外历史。`]),
+  ].join("\n");
+
+  return {
+    text: `${header}\n\n${lines.join("\n")}`,
+    memoryIds: ordered.map(memory => memory.id),
+  };
 }
 
 function renderNavigationGraph(triples: GmNavigationTriple[]): string {

@@ -23,6 +23,21 @@ describe("graph extraction data contract", () => {
     expect(() => assertGraphExtractionContract(validPayload)).not.toThrow();
   });
 
+  it.each(["completed", "partial", "failed", "informational", "unknown"])(
+    "accepts the declared outcome %s",
+    outcome => {
+      expect(() => assertGraphExtractionContract({ ...validPayload, outcome })).not.toThrow();
+    },
+  );
+
+  it.each(["success", "COMPLETED", " completed", "banana"])(
+    "rejects the undeclared outcome %s before persistence",
+    outcome => {
+      expect(() => assertGraphExtractionContract({ ...validPayload, outcome }))
+        .toThrow("contract violation");
+    },
+  );
+
   it("accepts non-empty model-authored triple values without style policing", () => {
     const payload = {
       ...validPayload,

@@ -7,14 +7,23 @@
         dbBusyTimeoutMs: !!js "process.env.GRAPH_MEMORY_DB_BUSY_TIMEOUT_MS === undefined ? undefined : Number(process.env.GRAPH_MEMORY_DB_BUSY_TIMEOUT_MS)"
         extractionEnabled: true
         recallEnabled: true
+        # Natively aligned with DeepSeek Harness v0.3: active-only avoids
+        # per-turn prompt mutation (preserving multi-turn KV cache) and
+        # prevents cross-session silent pollution; switch to "index" or "full"
+        # via GRAPH_MEMORY_RECALL_MODE when passive injection is desired.
+        recallMode: !!js "process.env.GRAPH_MEMORY_RECALL_MODE || 'active-only'"
+        recallScope: !!js "process.env.GRAPH_MEMORY_RECALL_SCOPE || 'all'"
         recallMaxNodes: 6
         # Optional cosine floor. Leave unset unless calibrated for the chosen
         # embedding model; ranked top-k is provider-neutral by default.
         semanticScoreThreshold: !!js "process.env.GRAPH_MEMORY_SEMANTIC_SCORE_THRESHOLD === undefined ? undefined : Number(process.env.GRAPH_MEMORY_SEMANTIC_SCORE_THRESHOLD)"
-        # Automatic recall is the default path and needs no tool schema.
-        # Set to search for gm_search, or all for administrative tools.
-        assistantTools: none
+        # Expose lightweight native navigation tools (gm_navigate, gm_read_turn)
+        # aligned with DSH's TOOL_SESSION_QUERY slot. Set to all for admin tools.
+        assistantTools: !!js "process.env.GRAPH_MEMORY_ASSISTANT_TOOLS || 'navigation'"
         maintenanceInterval: 6
+        # Optional grace window (ms) for headless one-shot CLI runs to finish
+        # background extraction before exit.
+        shutdownDrainTimeoutMs: !!js "process.env.GRAPH_MEMORY_SHUTDOWN_DRAIN_TIMEOUT_MS ? Number(process.env.GRAPH_MEMORY_SHUTDOWN_DRAIN_TIMEOUT_MS) : 0"
         # Extraction is a separate, lightweight workload. If these variables
         # are set, this route takes precedence over the foreground Agent model.
         llmProvider: !!js process.env.GRAPH_MEMORY_LLM_PROVIDER
@@ -35,10 +44,11 @@
           retentionDays: 0
           batchSize: 500
           dryRun: false
-        # Graph Memory retains the newest completed user turns and replaces
-        # the older model-surface prefix itself. This is model-free: no DSH
-        # compaction/summarization request and no growing checkpoint.
-        contextCompactionEnabled: true
+        # Let DSH's native threshold-based compactor manage surface compaction
+        # by default so multi-turn KV cache prefixes stay intact. Opt in to
+        # Graph Memory's rolling window takeover via GRAPH_MEMORY_CONTEXT_COMPACTION=true.
+        contextCompactionEnabled: !!js "process.env.GRAPH_MEMORY_CONTEXT_COMPACTION === 'true'"
+        projectCompletedTurnTools: !!js "process.env.GRAPH_MEMORY_PROJECT_COMPLETED_TURN_TOOLS === 'true'"
         freshTurnCount: 5
         # Secrets stay outside the bundle and repository. Set these variables
         # in the environment that starts DSH to enable semantic vector recall.

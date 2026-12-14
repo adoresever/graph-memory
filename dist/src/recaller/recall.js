@@ -10,7 +10,7 @@
  * to the current user question.
  */
 import { createHash } from "crypto";
-import { searchNodes, vectorSearchWithScore, graphWalk, saveVector, getVectorHash, searchTurnMemories, turnMemoryVectorSearchWithScore, nodesForTurnMemories, saveTurnVector, getTurnVectorHash, getNavigationTriplesForMemories, findNavigationSeedTermIds, navigationCandidateTermIds, rankTurnMemoryIdsByNavigation, getTurnMemoriesByIds, hasTurnMemories, } from "../store/store.js";
+import { searchNodes, vectorSearchWithScore, graphWalk, saveVector, getVectorHash, searchTurnMemories, turnMemoryVectorSearchWithScore, nodesForTurnMemories, saveTurnVector, getTurnVectorHash, getNavigationTriplesForMemories, findNavigationSeedTermIds, navigationCandidateTermIds, rankTurnMemoryIdsByNavigation, getTurnMemoriesByIds, getNavigationTermDocFreq, getTurnMemoryVectorScores, hasTurnMemories, } from "../store/store.js";
 import { personalizedNavigationPageRank } from "../graph/pagerank.js";
 export class Recaller {
     db;
@@ -25,8 +25,9 @@ export class Recaller {
         this.embed = fn;
         this.embeddingFingerprint = fingerprint;
     }
-    async recall(query) {
+    async recall(query, options = {}) {
         const limit = this.cfg.recallMaxNodes;
+        const { visibility, allowReverseMatch = false } = options;
         let queryVector;
         if (this.embed) {
             try {
@@ -37,19 +38,48 @@ export class Recaller {
                 // temporarily unavailable.
             }
         }
-        const directMemories = this.recallTurnMemories(query, limit, queryVector);
-        const seedIds = findNavigationSeedTermIds(this.db, query, directMemories.map(memory => memory.id));
+        const directMemories = this.recallTurnMemories(query, limit, queryVector, visibility);
+        const seedIds = findNavigationSeedTermIds(this.db, query, visibility
+            ? () => this.recallTurnMemories(query, limit, queryVector).map(memory => memory.id)
+            : directMemories.map(memory => memory.id), { allowReverseMatch });
         let graphMemories = [];
         let navigationScores = new Map();
         if (seedIds.length) {
+            const termDocFreq = getNavigationTermDocFreq(this.db);
+            const seedWeights = new Map();
+            for (const seedId of seedIds) {
+                const df = termDocFreq.get(seedId) ?? 1;
+                // IDF hub dampening (ported from ChaTV): high-degree terms appearing
+                // across many turns are dampened so specific entities lead PPR.
+                seedWeights.set(seedId, df > 6 ? 1 / Math.log2(df) : 1);
+            }
             const candidateTermIds = navigationCandidateTermIds(this.db, seedIds);
-            navigationScores = personalizedNavigationPageRank(this.db, seedIds, candidateTermIds, this.cfg).scores;
-            graphMemories = getTurnMemoriesByIds(this.db, rankTurnMemoryIdsByNavigation(this.db, navigationScores));
+            const rawScores = personalizedNavigationPageRank(this.db, seedIds, candidateTermIds, this.cfg, seedWeights).scores;
+            for (const [termId, score] of rawScores) {
+                if (score <= 0)
+                    continue;
+                const df = termDocFreq.get(termId) ?? 1;
+                const dampened = df > 8 ? score / (1 + (df - 8) * 0.5) : score;
+                navigationScores.set(termId, dampened);
+            }
+            graphMemories = getTurnMemoriesByIds(this.db, rankTurnMemoryIdsByNavigation(this.db, navigationScores), visibility);
+            // When an embedding provider is active and direct semantic search found
+            // no matching turn, guard against an unrelated literal-seed false
+            // positive whose stored vector strongly contradicts the query.
+            if (queryVector && !directMemories.length && graphMemories.length) {
+                const threshold = this.cfg.semanticScoreThreshold ?? 0.7;
+                const contradictionFloor = Math.min(0.3, threshold * 0.5);
+                const vecScores = getTurnMemoryVectorScores(this.db, queryVector, graphMemories.map(memory => memory.id));
+                graphMemories = graphMemories.filter(memory => {
+                    const score = vecScores.get(memory.id);
+                    return score === undefined || score >= contradictionFloor;
+                });
+            }
         }
         const turnMemories = this.mergeTurnMemoryRanks(directMemories, graphMemories, limit);
         if (turnMemories.length) {
             const memoryIds = turnMemories.map(memory => memory.id);
-            const nodes = nodesForTurnMemories(this.db, memoryIds, limit);
+            const nodes = nodesForTurnMemories(this.db, memoryIds, limit, visibility);
             const { edges } = graphWalk(this.db, nodes.map(node => node.id), 0);
             return {
                 nodes,
@@ -60,7 +90,63 @@ export class Recaller {
         }
         // Databases created before the turn-memory migration remain searchable.
         // The same confidence rule applies; a legacy node match cannot bypass it.
-        return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db));
+        return this.recallPrecise(query, limit, queryVector, hasTurnMemories(this.db), visibility);
+    }
+    /**
+     * Run multiple bounded recall queries and fuse results with deduplication
+     * while preserving the full layered `RecallResult` (`turnMemories`,
+     * `triples`, `nodes`, `edges`). Addresses the core multi-query need from
+     * PR #101 without noisy bigram skill-catalog expansion.
+     */
+    async recallMulti(queries, options = {}) {
+        const maxQueries = Math.max(1, Math.min(8, options.maxQueries ?? 4));
+        const uniqueQueries = Array.from(new Set(queries.map(q => q.trim()).filter(Boolean))).slice(0, maxQueries);
+        if (!uniqueQueries.length)
+            return { nodes: [], edges: [], turnMemories: [], triples: [] };
+        if (uniqueQueries.length === 1)
+            return this.recall(uniqueQueries[0], options);
+        const results = await Promise.all(uniqueQueries.map(q => this.recall(q, options)));
+        return Recaller.mergeMany(results, this.cfg.recallMaxNodes);
+    }
+    static mergeMany(results, limit) {
+        const turnScores = new Map();
+        const nodeMap = new Map();
+        const edgeMap = new Map();
+        const tripleMap = new Map();
+        for (const res of results) {
+            res.turnMemories.forEach((memory, index) => {
+                const entry = turnScores.get(memory.id);
+                const add = 1 / (60 + index + 1);
+                if (entry)
+                    entry.score += add;
+                else
+                    turnScores.set(memory.id, { memory, score: add });
+            });
+            for (const triple of res.triples) {
+                if (!tripleMap.has(triple.id))
+                    tripleMap.set(triple.id, triple);
+            }
+            for (const node of res.nodes) {
+                if (!nodeMap.has(node.id) && nodeMap.size < limit)
+                    nodeMap.set(node.id, node);
+            }
+            for (const edge of res.edges) {
+                if (!edgeMap.has(edge.id))
+                    edgeMap.set(edge.id, edge);
+            }
+        }
+        const turnMemories = Array.from(turnScores.values())
+            .sort((a, b) => b.score - a.score
+            || b.memory.updatedAt - a.memory.updatedAt
+            || a.memory.id.localeCompare(b.memory.id))
+            .slice(0, limit)
+            .map(entry => entry.memory);
+        const keptMemoryIds = new Set(turnMemories.map(m => m.id));
+        const triples = Array.from(tripleMap.values()).filter(t => keptMemoryIds.has(t.memoryId));
+        const nodes = Array.from(nodeMap.values());
+        const keptNodeIds = new Set(nodes.map(n => n.id));
+        const edges = Array.from(edgeMap.values()).filter(e => keptNodeIds.has(e.fromId) && keptNodeIds.has(e.toId));
+        return { nodes, edges, turnMemories, triples };
     }
     /**
      * Fuse independent summary and graph ranks without mixing incomparable
@@ -97,11 +183,11 @@ export class Recaller {
             .slice(0, limit)
             .map(candidate => candidate.memory);
     }
-    recallTurnMemories(query, limit, queryVector) {
-        const lexical = searchTurnMemories(this.db, query, limit);
+    recallTurnMemories(query, limit, queryVector, visibility) {
+        const lexical = searchTurnMemories(this.db, query, limit, visibility);
         const threshold = this.cfg.semanticScoreThreshold;
         const semantic = queryVector && threshold !== undefined
-            ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold)
+            ? turnMemoryVectorSearchWithScore(this.db, queryVector, limit, threshold, visibility)
             : [];
         const selected = [];
         const seen = new Set();
@@ -121,11 +207,11 @@ export class Recaller {
      * Preserve semantic rank. FTS5 contributes exact terms and is the complete
      * fallback when the embedding provider is absent or temporarily fails.
      */
-    async recallPrecise(query, limit, queryVector, legacyOnly = false) {
-        const lexical = searchNodes(this.db, query, limit, legacyOnly);
+    async recallPrecise(query, limit, queryVector, legacyOnly = false, visibility) {
+        const lexical = searchNodes(this.db, query, limit, legacyOnly, visibility);
         const threshold = this.cfg.semanticScoreThreshold;
         const semantic = queryVector && threshold !== undefined
-            ? vectorSearchWithScore(this.db, queryVector, limit, threshold, legacyOnly)
+            ? vectorSearchWithScore(this.db, queryVector, limit, threshold, legacyOnly, visibility)
             : [];
         const selected = [];
         const selectedIds = new Set();

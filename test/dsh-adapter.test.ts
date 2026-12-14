@@ -320,6 +320,67 @@ describe("native DSH context takeover", () => {
     await Promise.all(cleanups.map(cleanup => cleanup()));
   });
 
+  it("backfills cross-session evidence when the leading memories are already on the live surface", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gm-dsh-visible-recall-"));
+    const dbPath = join(dir, "graph-memory.db");
+    const { context, listeners, cleanups } = adapterContext(async function* () {});
+    apply(context, {
+      dbPath,
+      extractionEnabled: false,
+      recallEnabled: true,
+      contextCompactionEnabled: false,
+      projectCompletedTurnTools: false,
+      recallMaxNodes: 2,
+    });
+    try {
+      const stored = new DatabaseSync(dbPath);
+      try {
+        for (const [sessionId, turn, firstSeq, label] of [
+          ["dsh:visibility-current", 1, 0, "live-evidence-1"],
+          ["dsh:visibility-current", 2, 2, "live-evidence-2"],
+          ["dsh:history", 1, 0, "historical-evidence"],
+        ] as const) {
+          const userId = `${sessionId}:${firstSeq}`;
+          const assistantId = `${sessionId}:${firstSeq + 1}`;
+          saveMessageOnce(stored, userId, sessionId, turn, "user", `question ${label}`);
+          saveMessageOnce(stored, assistantId, sessionId, turn, "assistant", `answer ${label}`);
+          const memory = upsertTurnMemory(stored, {
+            sessionId, summary: `release-port ${label}`, outcome: "completed",
+            sources: [{ messageId: userId, turnIndex: turn }, { messageId: assistantId, turnIndex: turn }],
+          });
+          stored.prepare("UPDATE gm_turn_memories SET updated_at=? WHERE id=?")
+            .run(Date.now() - (sessionId === "dsh:history" ? 60_000 : 0), memory.id);
+        }
+      } finally {
+        stored.close();
+      }
+      const agentListeners = new Map<string, (...args: any[]) => any>();
+      const agent: any = {
+        id: "visibility-current",
+        session: {
+          id: "visibility-current",
+          events: [userMsg(0, "old question 1"), { type: "assistant/message", seq: 1, data: {} }, userMsg(2, "old question 2"), { type: "assistant/message", seq: 3, data: {} }],
+          surface: { nodes: [0, 1, 2, 3] },
+        },
+        ctx: { on(name: string, listener: (...args: any[]) => any) { agentListeners.set(name, listener); return () => {}; } },
+      };
+      listeners.get("agent/created")![0]({ agent });
+      const currentUser = { role: "user", source: { kind: "user" }, content: [{ type: "text", text: "release-port" }] };
+      const decision = await agentListeners.get("agent/pre-step")!({
+        agent, messages: [currentUser], signal: new AbortController().signal, step: 1,
+      }, async () => ({ kind: "enter", messages: [currentUser] }));
+      expect(decision.messages).toHaveLength(2);
+      expect(decision.messages.at(-1)).toBe(currentUser);
+      const recalledText = decision.messages[0].content[0].text;
+      expect(recalledText).toContain("release-port historical-evidence");
+      expect(recalledText).toContain("answer historical-evidence");
+      expect(recalledText).not.toContain("live-evidence");
+    } finally {
+      await Promise.all(cleanups.map(cleanup => cleanup()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("injects SPO/PPR-selected cross-session source Q/A before the current user", async () => {
     const dir = mkdtempSync(join(tmpdir(), "gm-dsh-navigation-recall-"));
     const dbPath = join(dir, "graph-memory.db");
