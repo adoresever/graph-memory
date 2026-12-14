@@ -71,17 +71,17 @@ Graph Memory 接管的是**发给模型的历史表面**，不会删除 DSH 的�
 
 ## 安装到 DeepSeek Harness
 
-`1.6.0-beta.17` 修复 DSH 0.1.7+ / Session V4 的消息来源兼容问题（#113）和抽取模型不支持 `off` 导致的记忆失效（#117）；SQLite 写锁等待可配置。上下文窗口和召回策略保持原样。[修复内容与旧数据恢复 →](docs/DSH_COMPATIBILITY_20260930_CN.md)
+`1.6.0` 原生对齐 DeepSeek Harness（`v0.3.0-rc.1`）：基于增量高密度实体路标的轻量导航图谱直接锚定 DSH 原生 `(session, turn, seq)` 坐标；新增 `recallMode: "active-only" | "index" | "full"`（`cordis.patch.yml` 默认 `active-only` 保住多轮 KV Cache，#108）、词边界/DF 阻尼/向量矛盾门禁防静默污染（#124）、多查询融合 `recallMulti` / `gm_navigate({ queries })`（#101）、支持 DSH 实时会话直读回退的 `gm_read_turn`，以及 Pro Lite 实时导航图快照（#121）。
 
-Node.js 22.13+ · 不 fork DSH · 在 npm `1.6` 发布完成前，请安装已经固定的 GitHub 版本：
+Node.js 22.13+ · DSH `>=0.1.5`（已在 `v0.3.0-rc.1` 真机实测）· 不 fork DSH：
 
 ```bash
-npx @deepseek-ai/dsh plugin --profile web add github:adoresever/graph-memory#v1.6.0-beta.17
+npx @deepseek-ai/dsh plugin --profile web add github:adoresever/graph-memory#v1.6.0
 npx @deepseek-ai/dsh --profile web --dump-config
 npx @deepseek-ai/dsh web
 ```
 
-npm registry 当前仍是旧版 `1.5.8`，不要用它验证 DSH。待 `npm view graph-memory version` 返回 `1.6.0-beta.17` 或更新版本后，才改用 `npx @deepseek-ai/dsh plugin --profile web add graph-memory`。
+待 `npm view graph-memory version` 返回 `1.6.0` 后，可直接通过 npm 安装：`npx @deepseek-ai/dsh plugin --profile web add graph-memory`。
 
 在 **Settings → Plugins** 确认 graph-memory/dsh 已启用。默认数据库位于 $DSH_HOME/graph-memory/graph-memory.db，通常是 ~/.dsh/graph-memory/graph-memory.db。
 
@@ -116,6 +116,8 @@ dsh web
 
 | 工具 | 用途 |
 |---|---|
+| `gm_navigate` | Layer-1 高密度导航（单 `query`、多 `queries` 融合，或空参查看全库主题总览），直接返回 DSH 原生 `(session, turn, seq)` 坐标 |
+| `gm_read_turn` | Layer-2 主动拉取精确原始问答（按原生 `turn` / `sessionId` 或 `memoryId`，支持 DSH 实时会话日志直读回退） |
 | gm_status | 存储、抽取、召回、向量与保留状态 |
 | gm_search | 显式搜索图记忆 |
 | gm_record | 确定性写入 TASK、SKILL 或 EVENT |
@@ -123,7 +125,7 @@ dsh web
 | gm_maintain | 执行一次有界维护 |
 | gm_retry_extraction | 显式重试待处理或隔离的抽取任务 |
 
-自动召回不需要工具调用。抽取可通过 GRAPH_MEMORY_LLM_PROVIDER 和 GRAPH_MEMORY_LLM_MODEL 使用独立模型；可选控制项为 GRAPH_MEMORY_LLM_REASONING_EFFORT 与 GRAPH_MEMORY_LLM_MAX_TOKENS。
+`cordis.patch.yml` 默认采用 `recallMode: "active-only"` + `assistantTools: "navigation"`（零静默污染、保住多轮 KV Cache）；可通过 `GRAPH_MEMORY_RECALL_MODE=index|full`、`GRAPH_MEMORY_RECALL_SCOPE=current|all` 或 `GRAPH_MEMORY_CONTEXT_COMPACTION=true` 按需切换。抽取可通过 GRAPH_MEMORY_LLM_PROVIDER 和 GRAPH_MEMORY_LLM_MODEL 使用独立模型；可选控制项为 GRAPH_MEMORY_LLM_REASONING_EFFORT 与 GRAPH_MEMORY_LLM_MAX_TOKENS。
 
 未指定推理档位时，插件读取模型能力：支持 `off` 就关闭思考，否则使用宿主声明的第一个档位；无推理能力时不发送该字段。路由或供应商错误保留原始问答为待处理状态，并在日志和 `gm_status` 中显示具体原因。恢复旧版已隔离记录时，启用 `assistantTools: all` 后调用 `gm_retry_extraction`。SQLite 锁等待通过 `GRAPH_MEMORY_DB_BUSY_TIMEOUT_MS` 配置，默认 5000 毫秒。
 
@@ -164,7 +166,7 @@ openclaw gateway restart
 
 ## 验证与边界
 
-当前 beta `1.6.0-beta.17` 已通过 **149/149 自动化测试**，包含 DSH `0.2.0-rc.2` 官方 V4 校验器回归和真实 SQLite 写锁争用。上方 GLM-5.2 的 20 轮结果来自 2026-09-09 的导航升级实验；此次兼容性修复未重新运行该付费实验。
+`1.6.0` 已通过 **183/183 自动化测试**（Node 22 & 24，覆盖 DSH V4 校验器、SQLite 锁争用、词边界/DF 阻尼导航召回与 Pro Lite 实时导航图快照），并在真实 `@deepseek-ai/dsh@0.3.0-rc.1` 上完成 8 轮双会话真机质检（100% 抽取与向量落盘、0 跨会话污染、真实多轮 KV Cache 命中率 `93.9%–99.2%` / 均值 `96.5%`）。
 
 - 结构化抽取仍依赖模型遵守合同：历史实测 20/20 成功。结构合同错误保持隔离；模型路由和供应商错误保持待处理，修正配置后可显式重试。
 - 召回数量由 Top-K 限制。聚焦问题实测成功；一次包含多个主题的宽查询可能需要提高 Top-K 或拆开提问。

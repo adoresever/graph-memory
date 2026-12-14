@@ -71,17 +71,17 @@ The graph is a **navigation layer**, not a replacement for evidence. `TASK`, `SK
 
 ## Install on DeepSeek Harness
 
-`1.6.0-beta.17` fixes producer attribution on DSH 0.1.7+ / Session V4 (#113), extraction on models that cannot use `off` (#117), and configurable SQLite lock waiting. Context-window and recall policies remain unchanged. [Fix details and recovery instructions (Chinese) →](docs/DSH_COMPATIBILITY_20260930_CN.md)
+`1.6.0` aligns natively with DeepSeek Harness (`v0.3.0-rc.1`): high-density incremental SPO navigation anchored to DSH native `(session, turn, seq)` coordinates, `recallMode: "active-only" | "index" | "full"` (defaulting to `active-only` in `cordis.patch.yml` for KV-cache preservation, #108), boundary-safe / DF-dampened / vector-guarded recall (#124), multi-query fusion (`recallMulti` / `gm_navigate({ queries })`, #101), live DSH session read-through (`gm_read_turn`), and live SPO navigation snapshots in Pro Lite (#121).
 
-Node.js `22.13+` · no DSH fork · until npm `1.6` is published, install the pinned GitHub release:
+Node.js `22.13+` · DSH `>=0.1.5` (verified on `v0.3.0-rc.1`) · no DSH fork:
 
 ```bash
-npx @deepseek-ai/dsh plugin --profile web add github:adoresever/graph-memory#v1.6.0-beta.17
+npx @deepseek-ai/dsh plugin --profile web add github:adoresever/graph-memory#v1.6.0
 npx @deepseek-ai/dsh --profile web --dump-config
 npx @deepseek-ai/dsh web
 ```
 
-The npm registry still serves the old `1.5.8`; do not use it to validate DSH. Switch to `npx @deepseek-ai/dsh plugin --profile web add graph-memory` only after `npm view graph-memory version` reports `1.6.0-beta.17` or newer.
+Once `npm view graph-memory version` reports `1.6.0`, you can install directly from npm with `npx @deepseek-ai/dsh plugin --profile web add graph-memory`.
 
 Confirm that `graph-memory/dsh` is active under **Settings → Plugins**. The default database is `$DSH_HOME/graph-memory/graph-memory.db`, normally `~/.dsh/graph-memory/graph-memory.db`.
 
@@ -116,6 +116,8 @@ dsh web
 
 | Tool | Purpose |
 |---|---|
+| `gm_navigate` | Fast Layer-1 navigation (`query`, multi-`queries`, or empty for Topic Map) returning DSH native `(session, turn, seq)` pointers |
+| `gm_read_turn` | Layer-2 active pull of exact original Q/A by native `(turn [, sessionId])` or `memoryId` (with live DSH session fallback) |
 | `gm_status` | Store, extraction, recall, vector, and retention state |
 | `gm_search` | Explicit graph-memory search |
 | `gm_record` | Deterministically persist a `TASK`, `SKILL`, or `EVENT` |
@@ -123,7 +125,7 @@ dsh web
 | `gm_maintain` | One bounded maintenance tick |
 | `gm_retry_extraction` | Explicitly retry pending or quarantined extraction |
 
-Automatic recall needs no tool call. Extraction may use a dedicated model via `GRAPH_MEMORY_LLM_PROVIDER` and `GRAPH_MEMORY_LLM_MODEL`; optional reasoning and output controls are `GRAPH_MEMORY_LLM_REASONING_EFFORT` and `GRAPH_MEMORY_LLM_MAX_TOKENS`.
+`cordis.patch.yml` defaults to `recallMode: "active-only"` + `assistantTools: "navigation"` (preserving multi-turn KV cache and preventing cross-session prompt pollution). Switch via `GRAPH_MEMORY_RECALL_MODE=index|full`, `GRAPH_MEMORY_RECALL_SCOPE=current|all`, or `GRAPH_MEMORY_CONTEXT_COMPACTION=true`. Extraction may use a dedicated model via `GRAPH_MEMORY_LLM_PROVIDER` and `GRAPH_MEMORY_LLM_MODEL`; optional reasoning and output controls are `GRAPH_MEMORY_LLM_REASONING_EFFORT` and `GRAPH_MEMORY_LLM_MAX_TOKENS`.
 
 Without an explicit effort, extraction reads the exact model capability: prefer `off`, otherwise the host's first advertised effort, or omit the field on non-reasoning models. Route/provider failures keep source Q/A pending and report the cause in logs and `gm_status`. To recover old quarantined records, enable `assistantTools: all` and invoke `gm_retry_extraction`. Configure SQLite lock waiting with `GRAPH_MEMORY_DB_BUSY_TIMEOUT_MS` (default: 5000 milliseconds).
 
@@ -164,7 +166,7 @@ The repository also contains an experimental read-only DSH Pro Lite Host + Clien
 
 ## Verification and limits
 
-Current beta `1.6.0-beta.17` passes **149/149 automated tests**, including DSH `0.2.0-rc.2`'s official V4 validator and real SQLite write contention. The GLM-5.2 20-turn figures above come from the navigation-upgrade run on 2026-09-09; this compatibility patch did not rerun that paid experiment.
+Release `1.6.0` passes **183/183 automated tests** (Node 22 & 24, including DSH V4 validation, SQLite contention, boundary-safe navigation recall, and Pro Lite live navigation snapshots) and real end-to-end 8-turn multi-session QA inside `@deepseek-ai/dsh@0.3.0-rc.1` (100% extraction & vector persistence, 0 cross-session pollution, 93.9%–99.2% / avg 96.5% KV-cache hit rate).
 
 - Structured extraction still depends on model contract compliance: the historical run succeeded 20/20 times. Contract failures stay quarantined; route/provider failures remain pending for explicit retry after configuration is corrected.
 - Recall is bounded by configurable Top-K. Focused probes succeeded; one broad multi-topic query can require a larger Top-K or separate questions.

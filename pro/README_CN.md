@@ -4,10 +4,11 @@
 
 ## 当前已经实现
 
-- `SqliteGraphSnapshotStore` 直接读取 Community 插件维护的节点与边，不要求 Neo4j。
-- `GraphMemoryProHostApi` 只暴露 `getSnapshot()` 和 `getNodeDetail()`，不暴露数据库连接、SQL、Cypher 或凭据。
-- 图快照限制节点数、边数和文本长度；概览不返回记忆正文和会话标识。
-- `graph-memory/pro/dsh` 提供 DSH Host 插件，并注册 `gm_graph_snapshot`、`gm_graph_node` 两个可测试入口。
+- `SqliteGraphSnapshotStore` 同时支持两套只读投影（均直读 Community SQLite，不要求 Neo4j）：
+  - **实时导航图快照（推荐，`1.6.0` 新增，解 #121）**：`getNavigationSnapshot()` 与 `getNavigationTermDetail()` 直接读取持续增长的 `gm_navigation_terms` + `gm_navigation_triples` + `gm_turn_memories`，并支持按词项溯源到对应轮次摘要与精确原话；
+  - **旧版概念图快照（向后兼容）**：`getSnapshot()` 与 `getNodeDetail()` 仅覆盖 legacy `gm_nodes` / `gm_edges` 表。
+- `GraphMemoryProHostApi` 不暴露数据库连接、SQL、Cypher 或凭据；概览快照限制节点数、边数与文本长度，不泄露会话标识。
+- `graph-memory/pro/dsh` 提供 DSH Host 插件，并注册 `gm_navigation_snapshot`、`gm_navigation_term`（实时导航图）以及 `gm_graph_snapshot`、`gm_graph_node`（legacy 概念图）。
 - `GraphMemoryProRemoteService` 通过 Typert 暴露只读 `snapshot/detail`，Client 不能绕过 Host 直接查询数据库。
 - `dsh-pro/` 是独立的 `graph-memory-pro-dsh` bundle，在 DSH Web 侧边栏注册只读快照视图。
 - Cordis disposer 会同时撤销 Host 服务并关闭它拥有的 SQLite 连接。
@@ -37,8 +38,9 @@ Community 插件和 Pro Lite 默认读取同一个文件：
 
 启动后可在模型工具列表中看到：
 
-- `gm_graph_snapshot`：按关键词、节点类型和数量上限读取图投影。
-- `gm_graph_node`：用户选中一个节点后，按 opaque id 读取受限正文。
+- `gm_navigation_snapshot`：读取实时增长的 SPO 导航图快照（支持 `query`、`communityId`、`maxNodes`、`maxEdges`）。
+- `gm_navigation_term`：选中一个导航词项后，按 opaque id 读取关联三元组与溯源轮次摘要。
+- `gm_graph_snapshot` / `gm_graph_node`：兼容读取 legacy `gm_nodes`/`gm_edges` 概念图。
 
 ## 与旧 Pro 的关系
 
