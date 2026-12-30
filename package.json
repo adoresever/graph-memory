@@ -103,6 +103,24 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    }
+    },
+    "dataDirsVersion": 3,
+    "dataDirs": [
+      {
+        "id": "graph-memory-store",
+        "root": "dshHome",
+        "path": "graph-memory",
+        "role": "config",
+        "consistency": "sqlite-wal",
+        "label": {
+          "zh": "知识图谱记忆库",
+          "en": "Graph Memory store"
+        },
+        "exclude": [
+          "*.lock",
+          "*.tmp"
+        ]
+      }
+    ]
   }
 }
